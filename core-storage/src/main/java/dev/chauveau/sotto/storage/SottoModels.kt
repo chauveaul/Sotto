@@ -71,6 +71,8 @@ data class SottoSettings(
     val activeLlmModelId: String? = null,
     val cleanupMode: CleanupMode = CleanupMode.FAST,
     val autoReturnToPreviousIme: Boolean = false,
+    val autoStartListening: Boolean = false,
+    val hapticFeedback: Boolean = true,
     val handsFreeAutoStop: Boolean = true,
     val vadSilenceMs: Int = 1100,
     val removeFillers: Boolean = true,

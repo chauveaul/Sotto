@@ -20,4 +20,17 @@ class AudioCaptureControllerTest {
         val out = AudioCaptureController.normalizeQuietSpeech(floor)
         assertEquals(0.002f, out[0], 1e-6f)
     }
+
+    @Test
+    fun packsLongSegmentsInto24SecondChunks() {
+        val sr = AudioCaptureController.SAMPLE_RATE
+        // Three 15-second segments -> should pack into 2 chunks (15s + 15s > 24s)
+        val segs = listOf(FloatArray(sr * 15), FloatArray(sr * 15), FloatArray(sr * 8))
+        val chunks = SileroVadProcessor.packSegmentsIntoChunks(segs)
+        assertEquals(2, chunks.size)
+        // Single unbroken 50-second speech segment -> sliced into 3 chunks (24s + 24s + 2s)
+        val longSeg = listOf(FloatArray(sr * 50))
+        val sliced = SileroVadProcessor.packSegmentsIntoChunks(longSeg)
+        assertEquals(3, sliced.size)
+    }
 }

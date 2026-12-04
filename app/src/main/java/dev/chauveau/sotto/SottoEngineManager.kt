@@ -77,7 +77,7 @@ class SottoEngineManager(
         onStageChange: (String) -> Unit = {},
     ): DictationOutcome {
         val recorded = audioCapture.stopAndCollect()
-        if (recorded.samples.isEmpty()) {
+        if (recorded.chunks.isEmpty()) {
             scheduleIdleUnloads()
             return DictationOutcome("", "", 0L, 0L, false)
         }
@@ -85,7 +85,13 @@ class SottoEngineManager(
         val settings = preferences.currentSettings()
         onStageChange("Transcribing...")
         asrEngine.ensureLoaded(settings.activeAsrModel())
-        val asr = asrEngine.transcribe(recorded.samples, AudioCaptureController.SAMPLE_RATE)
+        val asr = asrEngine.transcribeChunks(
+            chunks = recorded.chunks,
+            sampleRate = AudioCaptureController.SAMPLE_RATE,
+            onChunkProgress = { idx, total ->
+                onStageChange("Transcribing ($idx/$total)...")
+            },
+        )
         if (asr.text.isBlank()) {
             scheduleIdleUnloads()
             return DictationOutcome("", "", asr.inferenceMs, 0L, false)

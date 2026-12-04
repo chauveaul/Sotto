@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;27.1.12297006
+            cmake;3.22.1
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache fetched third-party deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/llama.cpp
+            sherpa-onnx/libs
+            app/src/main/assets/models
+          key: sotto-deps-${{ hashFiles('scripts/fetch-deps.sh') }}
+
+      - name: Fetch pinned dependencies
+        run: ./scripts/fetch-deps.sh
+
+      - name: Run unit tests & build Debug + Release APKs
+        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease
+
+      - name: Audit zero-network permissions (aapt2)
+        run: |
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          for APK in app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk; do
+            echo "=== Auditing $APK ==="
+            PERMS=$("$AAPT2" dump permissions "$APK")
+            echo "$PERMS"
+            echo "$PERMS" | grep -q "android.permission.RECORD_AUDIO" || { echo "MISSING RECORD_AUDIO"; exit 1; }
+            if echo "$PERMS" | grep -qE "android.permission.INTERNET|android.permission.ACCESS_NETWORK_STATE"; then
+              echo "FORBIDDEN NETWORK PERMISSION FOUND in $APK!"
+              exit 1
+            fi
+          done
+
+      - name: Audit 16 KB page alignment (zipalign)
+        run: |
+          ZIPALIGN="$ANDROID_HOME/build-tools/35.0.0/zipalign"
+          "$ZIPALIGN" -c -P 16 4 app/build/outputs/apk/debug/app-debug.apk
+          "$ZIPALIGN" -c -P 16 4 app/build/outputs/apk/release/app-release.apk
+          echo "16 KB page alignment verified."

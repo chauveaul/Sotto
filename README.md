@@ -3,6 +3,7 @@
 <p align="center">Zero-network, fully local two-stage voice dictation for Android and GrapheneOS.</p>
 
 <p align="center">
+  <a href="https://github.com/chauveaul/Sotto/actions/workflows/ci.yml"><img src="https://github.com/chauveaul/Sotto/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/chauveaul/Sotto" alt="GPL-3.0 license"></a>
   <img src="https://img.shields.io/badge/permissions-RECORD__AUDIO%20only-3ddc84" alt="RECORD_AUDIO only">
   <img src="https://img.shields.io/badge/Android-10%2B%20%7C%2016%20KB%20pages-f5a623" alt="Android 10+ and 16 KB page aligned">
@@ -17,7 +18,8 @@ It works out of the box with a bundled English model and supports optional SHA-2
 - **Zero network permission.** `INTERNET` and `ACCESS_NETWORK_STATE` are explicitly stripped from the merged Android manifest. Sotto cannot open a socket even in principle.
 - **No Accessibility service or screen overlay.** Integrates cleanly with HeliBoard, FlorisBoard, and AOSP keyboards through standard `InputMethodService` and `InputConnection` APIs.
 - **Works out of the box.** Bundles **Silero VAD v5** and **Moonshine v2 Tiny EN (quantized)** directly in the APK.
-- **Tuned for quiet ("sotto voce") speech.** Applies bounded gain normalization (up to +18 dB capped at 0.85 peak without amplifying mic floor noise), lowered Silero VAD threshold (`0.32`), and 200 ms onset/offset padding so soft consonants are not clipped.
+- **Tuned for quiet ("sotto voce") speech & long dictation.** Applies bounded gain normalization (up to +18 dB capped at 0.85 peak without amplifying mic floor noise), lowered Silero VAD threshold (`0.32`), 200 ms onset/offset padding, and automatic <=24 s VAD chunking for multi-minute dictations.
+- **Fast IME ergonomics.** Optional auto-listen on keyboard open, subtle haptic feedback, transient `AudioFocus` (pauses media while dictating), hold-to-repeat Backspace, quick punctuation/Space bar (`,`, `.`, `?`, `!`, `Space`), one-tap Undo, and a context-aware IME action button (`Send`, `Search`, `Go`, `Next`, `Done`, or `Enter`).
 - **Verified Official Model Upgrades.** Download **Moonshine v2 Base EN**, **NVIDIA Parakeet TDT 0.6B v2/v3**, or quantized **Qwen / Gemma 3 GGUFs** directly from official GitHub Releases and Hugging Face repos in your browser, then import them via Android's file picker with local **pinned SHA-256 verification** and native `libbz2` extraction (`libsotto_bz2.so`).
 - **Two-stage cleanup.**
   - **Fast mode (default, ~0 ms):** Filler-word removal, spoken punctuation commands, self-corrections (`"actually wait make it ..."`, `"scratch that"`), personal dictionary, voice snippets, per-app tone presets, and cursor-aware spacing and capitalization.

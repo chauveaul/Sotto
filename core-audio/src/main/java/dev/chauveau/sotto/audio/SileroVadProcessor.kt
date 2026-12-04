@@ -60,34 +60,29 @@ class SileroVadProcessor(
     }
 
     /**
-     * Flushes any trailing speech and drains all detected speech segments
-     * into a single contiguous float buffer suitable for ASR.
+     * Flushes any trailing speech and drains all detected speech segments.
      */
-    fun flushAndCollectSpeech(): FloatArray {
+    fun flushAndCollectSegments(): List<FloatArray> {
         vad.flush()
         val segments = mutableListOf<FloatArray>()
-        var total = 0
         while (!vad.empty()) {
             val seg = vad.front().samples
             vad.pop()
             if (seg.isNotEmpty()) {
                 segments += seg
-                total += seg.size
             }
         }
-        if (total == 0) return FloatArray(0)
+        return segments
+    }
 
-        // Pad start/end by 200 ms and separate segments by 160 ms so ASR encoders don't clip soft consonants
-        val edgePad = (AudioCaptureController.SAMPLE_RATE * 0.20f).toInt()
-        val gap = (AudioCaptureController.SAMPLE_RATE * 0.16f).toInt()
-        val out = FloatArray(edgePad * 2 + total + gap * (segments.size - 1))
-        var pos = edgePad
-        segments.forEachIndexed { i, seg ->
-            System.arraycopy(seg, 0, out, pos, seg.size)
-            pos += seg.size
-            if (i < segments.lastIndex) pos += gap
-        }
-        return out
+    /**
+     * Flushes any trailing speech and drains all detected speech segments
+     * into a single contiguous float buffer suitable for short ASR clips.
+     */
+    fun flushAndCollectSpeech(): FloatArray {
+        val segments = flushAndCollectSegments()
+        if (segments.isEmpty()) return FloatArray(0)
+        return joinSegmentsWithPadding(segments)
     }
 
     fun hasCompletedSegment(): Boolean = !vad.empty()
@@ -100,5 +95,66 @@ class SileroVadProcessor(
 
     fun release() {
         vad.release()
+    }
+
+    companion object {
+        const val MAX_CHUNK_SAMPLES = AudioCaptureController.SAMPLE_RATE * 24 // 24 s ceiling (< 30 s ASR limit)
+        private const val EDGE_PAD_SAMPLES = (AudioCaptureController.SAMPLE_RATE * 0.20f).toInt()
+        private const val GAP_SAMPLES = (AudioCaptureController.SAMPLE_RATE * 0.16f).toInt()
+
+        /**
+         * Packs VAD speech segments into ASR-safe chunks <= [maxChunkSamples] each.
+         * Oversized unbroken segments are sliced at [maxChunkSamples] boundaries.
+         */
+        fun packSegmentsIntoChunks(
+            segments: List<FloatArray>,
+            maxChunkSamples: Int = MAX_CHUNK_SAMPLES,
+        ): List<FloatArray> {
+            if (segments.isEmpty()) return emptyList()
+            val normalizedSegments = mutableListOf<FloatArray>()
+            for (seg in segments) {
+                if (seg.size <= maxChunkSamples) {
+                    normalizedSegments += seg
+                } else {
+                    var offset = 0
+                    while (offset < seg.size) {
+                        val end = minOf(offset + maxChunkSamples, seg.size)
+                        normalizedSegments += seg.copyOfRange(offset, end)
+                        offset = end
+                    }
+                }
+            }
+
+            val chunks = mutableListOf<FloatArray>()
+            val currentGroup = mutableListOf<FloatArray>()
+            var currentSamples = 0
+            for (seg in normalizedSegments) {
+                val extra = if (currentGroup.isEmpty()) seg.size else GAP_SAMPLES + seg.size
+                if (currentGroup.isNotEmpty() && currentSamples + extra > maxChunkSamples) {
+                    chunks += joinSegmentsWithPadding(currentGroup)
+                    currentGroup.clear()
+                    currentSamples = 0
+                }
+                currentGroup += seg
+                currentSamples += if (currentGroup.size == 1) seg.size else GAP_SAMPLES + seg.size
+            }
+            if (currentGroup.isNotEmpty()) {
+                chunks += joinSegmentsWithPadding(currentGroup)
+            }
+            return chunks
+        }
+
+        private fun joinSegmentsWithPadding(segments: List<FloatArray>): FloatArray {
+            val total = segments.sumOf { it.size }
+            if (total == 0) return FloatArray(0)
+            val out = FloatArray(EDGE_PAD_SAMPLES * 2 + total + GAP_SAMPLES * (segments.size - 1))
+            var pos = EDGE_PAD_SAMPLES
+            segments.forEachIndexed { i, seg ->
+                System.arraycopy(seg, 0, out, pos, seg.size)
+                pos += seg.size
+                if (i < segments.lastIndex) pos += GAP_SAMPLES
+            }
+            return out
+        }
     }
 }

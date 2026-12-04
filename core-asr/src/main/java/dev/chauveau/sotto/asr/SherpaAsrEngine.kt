@@ -26,6 +26,11 @@ data class TranscriptionResult(
 interface AsrEngine {
     suspend fun ensureLoaded(model: InstalledAsrModel)
     suspend fun transcribe(samples: FloatArray, sampleRate: Int = 16_000): TranscriptionResult
+    suspend fun transcribeChunks(
+        chunks: List<FloatArray>,
+        sampleRate: Int = 16_000,
+        onChunkProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): TranscriptionResult
     suspend fun unload()
     fun loadedModelId(): String?
 }
@@ -59,31 +64,46 @@ class SherpaAsrEngine(context: Context) : AsrEngine {
     }
 
     override suspend fun transcribe(samples: FloatArray, sampleRate: Int): TranscriptionResult =
+        transcribeChunks(if (samples.isEmpty()) emptyList() else listOf(samples), sampleRate)
+
+    override suspend fun transcribeChunks(
+        chunks: List<FloatArray>,
+        sampleRate: Int,
+        onChunkProgress: (Int, Int) -> Unit,
+    ): TranscriptionResult =
         withContext(Dispatchers.Default) {
             mutex.withLock {
                 val rec = recognizer ?: error("ASR model not loaded")
                 val modelName = currentModel?.displayName ?: "unknown"
-                val audioMs = (samples.size * 1000L) / sampleRate
-                if (samples.isEmpty()) {
+                val nonEmpty = chunks.filter { it.isNotEmpty() }
+                if (nonEmpty.isEmpty()) {
                     return@withLock TranscriptionResult("", 0L, 0L, modelName)
                 }
 
+                val totalAudioMs = (nonEmpty.sumOf { it.size.toLong() } * 1000L) / sampleRate
                 val t0 = System.nanoTime()
-                val stream = rec.createStream()
-                try {
-                    stream.acceptWaveform(samples, sampleRate)
-                    rec.decode(stream)
-                    val text = rec.getResult(stream).text.trim()
-                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-                    TranscriptionResult(
-                        text = text,
-                        inferenceMs = elapsedMs,
-                        audioDurationMs = audioMs,
-                        modelName = modelName,
-                    )
-                } finally {
-                    stream.release()
+                val parts = ArrayList<String>(nonEmpty.size)
+                nonEmpty.forEachIndexed { idx, chunk ->
+                    if (nonEmpty.size > 1) {
+                        onChunkProgress(idx + 1, nonEmpty.size)
+                    }
+                    val stream = rec.createStream()
+                    try {
+                        stream.acceptWaveform(chunk, sampleRate)
+                        rec.decode(stream)
+                        val piece = rec.getResult(stream).text.trim()
+                        if (piece.isNotEmpty()) parts += piece
+                    } finally {
+                        stream.release()
+                    }
                 }
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                TranscriptionResult(
+                    text = parts.joinToString(" "),
+                    inferenceMs = elapsedMs,
+                    audioDurationMs = totalAudioMs,
+                    modelName = modelName,
+                )
             }
         }
 

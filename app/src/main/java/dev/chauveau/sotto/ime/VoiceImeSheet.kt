@@ -6,7 +6,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,13 +24,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,6 +46,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,7 +59,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chauveau.sotto.storage.CleanupMode
 import dev.chauveau.sotto.ui.theme.SottoColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.abs
+
+enum class ImeActionKind {
+    ENTER,
+    SEND,
+    SEARCH,
+    GO,
+    NEXT,
+    DONE,
+}
 
 enum class ImePhase {
     IDLE,
@@ -68,6 +89,7 @@ data class ImeUiState(
     val cleanupMode: CleanupMode = CleanupMode.FAST,
     val hasSmartModel: Boolean = false,
     val isPasswordField: Boolean = false,
+    val imeAction: ImeActionKind = ImeActionKind.ENTER,
     val canUndo: Boolean = false,
     val lastTimingBadge: String? = null,
 )
@@ -83,7 +105,8 @@ fun VoiceImeSheet(
     onToggleCleanupMode: () -> Unit,
     onUndo: () -> Unit,
     onBackspace: () -> Unit,
-    onEnter: () -> Unit,
+    onInsertQuickText: (String) -> Unit,
+    onImeAction: () -> Unit,
     onSwitchKeyboard: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -300,16 +323,31 @@ fun VoiceImeSheet(
                 }
             }
 
-            // Right button: Backspace
-            SmallActionPill(
+            // Right button: Hold-to-repeat Backspace
+            RepeatingActionPill(
                 icon = Icons.AutoMirrored.Rounded.Backspace,
                 label = "Delete",
                 enabled = !isProcessing,
-                onClick = onBackspace,
+                onTrigger = onBackspace,
             )
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
+
+        // Quick punctuation & Space row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QuickKeyPill(",", enabled = !isProcessing, modifier = Modifier.weight(1f)) { onInsertQuickText(",") }
+            QuickKeyPill(".", enabled = !isProcessing, modifier = Modifier.weight(1f)) { onInsertQuickText(".") }
+            QuickKeyPill("?", enabled = !isProcessing, modifier = Modifier.weight(1f)) { onInsertQuickText("?") }
+            QuickKeyPill("!", enabled = !isProcessing, modifier = Modifier.weight(1f)) { onInsertQuickText("!") }
+            QuickKeyPill("Space", enabled = !isProcessing, modifier = Modifier.weight(1.8f)) { onInsertQuickText(" ") }
+        }
+
+        Spacer(Modifier.height(10.dp))
 
         // Bottom utility bar
         Row(
@@ -341,24 +379,113 @@ fun VoiceImeSheet(
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 8.dp),
             )
 
+            val (actionIcon, actionLabel, actionHighlighted) = when (state.imeAction) {
+                ImeActionKind.SEND -> Triple(Icons.AutoMirrored.Rounded.Send, "Send", true)
+                ImeActionKind.SEARCH -> Triple(Icons.Rounded.Search, "Search", true)
+                ImeActionKind.GO -> Triple(Icons.AutoMirrored.Rounded.ArrowForward, "Go", true)
+                ImeActionKind.NEXT -> Triple(Icons.AutoMirrored.Rounded.ArrowForward, "Next", false)
+                ImeActionKind.DONE -> Triple(Icons.Rounded.Check, "Done", true)
+                ImeActionKind.ENTER -> Triple(Icons.AutoMirrored.Rounded.KeyboardReturn, null, false)
+            }
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
-                    .background(SottoColors.Surface)
-                    .clickable(onClick = onEnter)
+                    .background(if (actionHighlighted) SottoColors.Accent else SottoColors.Surface)
+                    .clickable(onClick = onImeAction)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    Icons.AutoMirrored.Rounded.KeyboardReturn,
-                    contentDescription = "Enter",
-                    tint = SottoColors.Foreground,
+                    actionIcon,
+                    contentDescription = actionLabel ?: "Enter",
+                    tint = if (actionHighlighted) Color(0xFF111111) else SottoColors.Foreground,
                     modifier = Modifier.size(18.dp),
                 )
+                if (actionLabel != null) {
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = actionLabel,
+                        color = if (actionHighlighted) Color(0xFF111111) else SottoColors.Foreground,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun RepeatingActionPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    enabled: Boolean,
+    onTrigger: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val currentTrigger by rememberUpdatedState(onTrigger)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    currentTrigger()
+                    val repeatJob = scope.launch {
+                        delay(380L)
+                        while (isActive) {
+                            currentTrigger()
+                            delay(55L)
+                        }
+                    }
+                    waitForUpOrCancellation()
+                    repeatJob.cancel()
+                }
+            }
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (enabled) SottoColors.Foreground else SottoColors.Border,
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            color = if (enabled) SottoColors.Muted else SottoColors.Border,
+            fontSize = 11.sp,
+        )
+    }
+}
+
+@Composable
+private fun QuickKeyPill(
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(9.dp))
+            .background(SottoColors.Surface)
+            .border(1.dp, SottoColors.Border, RoundedCornerShape(9.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (enabled) SottoColors.Foreground else SottoColors.Border,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+        )
     }
 }
 

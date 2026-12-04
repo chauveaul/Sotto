@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.text.InputType
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -42,6 +44,8 @@ class SottoImeService : InputMethodService() {
     private var lastCommittedLength = 0
     private var currentPackageName: String? = null
     private var isPasswordField = false
+    private var currentImeActionId = EditorInfo.IME_ACTION_NONE
+    private var currentIsMultiLine = false
 
     private val app: SottoApplication
         get() = application as SottoApplication
@@ -81,7 +85,8 @@ class SottoImeService : InputMethodService() {
                         onToggleCleanupMode = ::toggleCleanupMode,
                         onUndo = ::undoLastDictation,
                         onBackspace = ::sendBackspace,
-                        onEnter = ::sendEnter,
+                        onInsertQuickText = ::insertQuickText,
+                        onImeAction = ::performImeAction,
                         onSwitchKeyboard = ::switchToPreviousKeyboard,
                         onOpenSettings = ::openSettingsApp,
                     )
@@ -96,7 +101,14 @@ class SottoImeService : InputMethodService() {
         imeLifecycle.onStart()
 
         currentPackageName = editorInfo?.packageName
-        isPasswordField = isPasswordInputType(editorInfo?.inputType ?: 0)
+        val inputType = editorInfo?.inputType ?: 0
+        isPasswordField = isPasswordInputType(inputType)
+        currentIsMultiLine = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+        val imeOpts = editorInfo?.imeOptions ?: 0
+        val noEnterAction = (imeOpts and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        val rawAction = imeOpts and EditorInfo.IME_MASK_ACTION
+        currentImeActionId = if (noEnterAction) EditorInfo.IME_ACTION_NONE else rawAction
+        val actionKind = resolveActionKind(currentImeActionId)
         lastCommittedLength = 0
 
         val hasMic = hasMicPermission()
@@ -105,6 +117,7 @@ class SottoImeService : InputMethodService() {
                 phase = if (hasMic) ImePhase.IDLE else ImePhase.NO_PERMISSION,
                 statusLine = if (hasMic) "Tap to talk or hold" else "Grant Microphone in Sotto",
                 isPasswordField = isPasswordField,
+                imeAction = actionKind,
                 canUndo = false,
             )
         }
@@ -112,6 +125,9 @@ class SottoImeService : InputMethodService() {
         if (hasMic) {
             serviceScope.launch {
                 runCatching { app.engineManager.warmupAsr() }
+            }
+            if (!restarting && latestSettings.autoStartListening) {
+                startDictation(handsFree = true)
             }
         }
     }
@@ -156,6 +172,7 @@ class SottoImeService : InputMethodService() {
                 },
             )
             if (!started) {
+                hapticReject()
                 uiState.update {
                     it.copy(
                         phase = ImePhase.ERROR,
@@ -164,6 +181,7 @@ class SottoImeService : InputMethodService() {
                 }
                 return@launch
             }
+            hapticTap()
             uiState.update {
                 it.copy(
                     phase = if (handsFree) ImePhase.LISTENING_HANDS_FREE else ImePhase.LISTENING_HOLD,
@@ -204,6 +222,7 @@ class SottoImeService : InputMethodService() {
 
             if (outcome.text.isNotEmpty()) {
                 currentInputConnection?.commitText(outcome.text, 1)
+                hapticConfirm()
                 lastCommittedLength = outcome.text.length
                 val timing = buildString {
                     append("${outcome.asrMs} ms")
@@ -233,6 +252,7 @@ class SottoImeService : InputMethodService() {
 
     private fun cancelDictation() {
         app.engineManager.cancelListening()
+        hapticReject()
         uiState.update {
             it.copy(
                 phase = ImePhase.IDLE,
@@ -258,17 +278,81 @@ class SottoImeService : InputMethodService() {
     }
 
     private fun sendBackspace() {
+        hapticTap()
         currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
         currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
         lastCommittedLength = 0
         uiState.update { it.copy(canUndo = false) }
     }
 
-    private fun sendEnter() {
-        currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-        currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+    private fun insertQuickText(token: String) {
+        hapticTap()
+        val ic = currentInputConnection ?: return
+        if (token in setOf(".", ",", "?", "!")) {
+            val before = ic.getTextBeforeCursor(2, 0)?.toString().orEmpty()
+            if (before.endsWith(" ")) {
+                ic.deleteSurroundingText(1, 0)
+            }
+            ic.commitText("$token ", 1)
+        } else {
+            ic.commitText(token, 1)
+        }
         lastCommittedLength = 0
         uiState.update { it.copy(canUndo = false) }
+    }
+
+    private fun performImeAction() {
+        hapticTap()
+        val ic = currentInputConnection
+        val handled = when (currentImeActionId) {
+            EditorInfo.IME_ACTION_SEND,
+            EditorInfo.IME_ACTION_SEARCH,
+            EditorInfo.IME_ACTION_GO,
+            EditorInfo.IME_ACTION_NEXT,
+            EditorInfo.IME_ACTION_DONE,
+            -> ic?.performEditorAction(currentImeActionId) == true
+            else -> false
+        }
+        if (!handled) {
+            ic?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            ic?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        }
+        lastCommittedLength = 0
+        uiState.update { it.copy(canUndo = false) }
+    }
+
+    private fun resolveActionKind(actionId: Int): ImeActionKind = when (actionId) {
+        EditorInfo.IME_ACTION_SEND -> ImeActionKind.SEND
+        EditorInfo.IME_ACTION_SEARCH -> ImeActionKind.SEARCH
+        EditorInfo.IME_ACTION_GO -> ImeActionKind.GO
+        EditorInfo.IME_ACTION_NEXT -> ImeActionKind.NEXT
+        EditorInfo.IME_ACTION_DONE -> ImeActionKind.DONE
+        else -> ImeActionKind.ENTER
+    }
+
+    private fun hapticTap() {
+        if (!latestSettings.hapticFeedback) return
+        window?.window?.decorView?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    private fun hapticConfirm() {
+        if (!latestSettings.hapticFeedback) return
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.KEYBOARD_TAP
+        }
+        window?.window?.decorView?.performHapticFeedback(constant)
+    }
+
+    private fun hapticReject() {
+        if (!latestSettings.hapticFeedback) return
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.REJECT
+        } else {
+            HapticFeedbackConstants.LONG_PRESS
+        }
+        window?.window?.decorView?.performHapticFeedback(constant)
     }
 
     private fun switchToPreviousKeyboard() {

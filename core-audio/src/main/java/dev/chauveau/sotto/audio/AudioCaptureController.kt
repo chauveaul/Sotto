@@ -21,6 +21,7 @@ import kotlin.math.sqrt
 
 data class RecordedAudio(
     val samples: FloatArray,
+    val chunks: List<FloatArray>,
     val durationMs: Long,
     val vadTrimmed: Boolean,
 )
@@ -165,10 +166,15 @@ class AudioCaptureController(context: Context) {
         abandonAudioFocus()
 
         val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
-        val vadSamples = activeVad?.flushAndCollectSpeech()
-        if (vadSamples != null && vadSamples.size >= MIN_SPEECH_SAMPLES) {
+        val vadSegments = activeVad?.flushAndCollectSegments().orEmpty()
+        val vadTotalSamples = vadSegments.sumOf { it.size }
+        if (vadTotalSamples >= MIN_SPEECH_SAMPLES) {
+            val chunks = SileroVadProcessor.packSegmentsIntoChunks(vadSegments)
+                .map { normalizeQuietSpeech(it) }
+            val joined = if (chunks.size == 1) chunks[0] else concatArrays(chunks)
             return RecordedAudio(
-                samples = normalizeQuietSpeech(vadSamples),
+                samples = joined,
+                chunks = chunks,
                 durationMs = durationMs,
                 vadTrimmed = true,
             )
@@ -186,8 +192,20 @@ class AudioCaptureController(context: Context) {
             rawTotalSamples = 0
             out
         }
+        if (raw.isEmpty()) {
+            return RecordedAudio(
+                samples = FloatArray(0),
+                chunks = emptyList(),
+                durationMs = durationMs,
+                vadTrimmed = false,
+            )
+        }
+        val chunks = SileroVadProcessor.packSegmentsIntoChunks(listOf(raw))
+            .map { normalizeQuietSpeech(it) }
+        val joined = if (chunks.size == 1) chunks[0] else concatArrays(chunks)
         return RecordedAudio(
-            samples = normalizeQuietSpeech(raw),
+            samples = joined,
+            chunks = chunks,
             durationMs = durationMs,
             vadTrimmed = false,
         )
@@ -215,7 +233,7 @@ class AudioCaptureController(context: Context) {
         val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
@@ -240,6 +258,17 @@ class AudioCaptureController(context: Context) {
          * Gently normalize toward 0.85 peak (capped at +18 dB / 8x) so ASR gets crisp dynamics
          * without blowing up background hiss on empty clips.
          */
+        internal fun concatArrays(parts: List<FloatArray>): FloatArray {
+            val total = parts.sumOf { it.size }
+            val out = FloatArray(total)
+            var pos = 0
+            for (p in parts) {
+                System.arraycopy(p, 0, out, pos, p.size)
+                pos += p.size
+            }
+            return out
+        }
+
         internal fun normalizeQuietSpeech(samples: FloatArray): FloatArray {
             if (samples.isEmpty()) return samples
             var peak = 0f

@@ -193,6 +193,8 @@ fun SottoSettingsApp(
                 else -> PreferencesTab(
                     settings = settings,
                     onAutoReturn = { v -> scope.launch { preferences.setAutoReturnToPreviousIme(v) } },
+                    onAutoStartListening = { v -> scope.launch { preferences.setAutoStartListening(v) } },
+                    onHapticFeedback = { v -> scope.launch { preferences.setHapticFeedback(v) } },
                     onHandsFreeAutoStop = { v -> scope.launch { preferences.setHandsFreeAutoStop(v) } },
                     onVadSilenceMs = { ms -> scope.launch { preferences.setVadSilenceMs(ms) } },
                     onRemoveFillers = { v -> scope.launch { preferences.setRemoveFillers(v) } },
@@ -863,6 +865,8 @@ private fun VocabularyTab(
 private fun PreferencesTab(
     settings: SottoSettings,
     onAutoReturn: (Boolean) -> Unit,
+    onAutoStartListening: (Boolean) -> Unit,
+    onHapticFeedback: (Boolean) -> Unit,
     onHandsFreeAutoStop: (Boolean) -> Unit,
     onVadSilenceMs: (Int) -> Unit,
     onRemoveFillers: (Boolean) -> Unit,
@@ -913,6 +917,18 @@ private fun PreferencesTab(
                         ),
                     )
                 }
+                ToggleRow(
+                    title = "Auto-listen on keyboard open",
+                    subtitle = "Start recording immediately when switching to Sotto Voice",
+                    checked = settings.autoStartListening,
+                    onCheckedChange = onAutoStartListening,
+                )
+                ToggleRow(
+                    title = "Haptic feedback",
+                    subtitle = "Subtle vibration on start, commit, cancel, and keys",
+                    checked = settings.hapticFeedback,
+                    onCheckedChange = onHapticFeedback,
+                )
                 ToggleRow(
                     title = "Auto-return to previous keyboard",
                     subtitle = "Switch back to HeliBoard/FlorisBoard right after committing text",

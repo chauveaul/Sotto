@@ -31,6 +31,8 @@ class SottoPreferencesStore(context: Context) {
         val ACTIVE_LLM_ID = stringPreferencesKey("active_llm_id")
         val CLEANUP_MODE = stringPreferencesKey("cleanup_mode")
         val AUTO_RETURN_IME = booleanPreferencesKey("auto_return_ime")
+        val AUTO_START_LISTENING = booleanPreferencesKey("auto_start_listening")
+        val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val HANDS_FREE_AUTO_STOP = booleanPreferencesKey("hands_free_auto_stop")
         val VAD_SILENCE_MS = intPreferencesKey("vad_silence_ms")
         val REMOVE_FILLERS = booleanPreferencesKey("remove_fillers")
@@ -65,6 +67,8 @@ class SottoPreferencesStore(context: Context) {
             activeLlmModelId = activeLlmId,
             cleanupMode = cleanupMode,
             autoReturnToPreviousIme = prefs[Keys.AUTO_RETURN_IME] ?: false,
+            autoStartListening = prefs[Keys.AUTO_START_LISTENING] ?: false,
+            hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
             handsFreeAutoStop = prefs[Keys.HANDS_FREE_AUTO_STOP] ?: true,
             vadSilenceMs = prefs[Keys.VAD_SILENCE_MS] ?: 1100,
             removeFillers = prefs[Keys.REMOVE_FILLERS] ?: true,
@@ -98,6 +102,14 @@ class SottoPreferencesStore(context: Context) {
 
     suspend fun setAutoReturnToPreviousIme(enabled: Boolean) {
         dataStore.edit { it[Keys.AUTO_RETURN_IME] = enabled }
+    }
+
+    suspend fun setAutoStartListening(enabled: Boolean) {
+        dataStore.edit { it[Keys.AUTO_START_LISTENING] = enabled }
+    }
+
+    suspend fun setHapticFeedback(enabled: Boolean) {
+        dataStore.edit { it[Keys.HAPTIC_FEEDBACK] = enabled }
     }
 
     suspend fun setHandsFreeAutoStop(enabled: Boolean) {

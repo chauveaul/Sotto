@@ -1,0 +1,162 @@
+package dev.chauveau.sotto.asr
+
+import android.content.Context
+import android.content.res.AssetManager
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineMoonshineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
+import dev.chauveau.sotto.storage.AsrModelKind
+import dev.chauveau.sotto.storage.InstalledAsrModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+
+data class TranscriptionResult(
+    val text: String,
+    val inferenceMs: Long,
+    val audioDurationMs: Long,
+    val modelName: String,
+)
+
+interface AsrEngine {
+    suspend fun ensureLoaded(model: InstalledAsrModel)
+    suspend fun transcribe(samples: FloatArray, sampleRate: Int = 16_000): TranscriptionResult
+    suspend fun unload()
+    fun loadedModelId(): String?
+}
+
+/**
+ * On-device speech recognizer powered by sherpa-onnx.
+ * Supports Moonshine v2 (bundled default), Moonshine v1, and NVIDIA Parakeet TDT 0.6B v2/v3.
+ */
+class SherpaAsrEngine(context: Context) : AsrEngine {
+    private val appContext = context.applicationContext
+    private val mutex = Mutex()
+
+    private var recognizer: OfflineRecognizer? = null
+    private var currentModel: InstalledAsrModel? = null
+
+    override fun loadedModelId(): String? = currentModel?.id
+
+    override suspend fun ensureLoaded(model: InstalledAsrModel) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (currentModel?.id == model.id && recognizer != null) return@withLock
+            recognizer?.release()
+            recognizer = null
+            currentModel = null
+
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val assetManager: AssetManager? = if (model.isBundled) appContext.assets else null
+            val config = buildRecognizerConfig(model, threads)
+            recognizer = OfflineRecognizer(assetManager, config)
+            currentModel = model
+        }
+    }
+
+    override suspend fun transcribe(samples: FloatArray, sampleRate: Int): TranscriptionResult =
+        withContext(Dispatchers.Default) {
+            mutex.withLock {
+                val rec = recognizer ?: error("ASR model not loaded")
+                val modelName = currentModel?.displayName ?: "unknown"
+                val audioMs = (samples.size * 1000L) / sampleRate
+                if (samples.isEmpty()) {
+                    return@withLock TranscriptionResult("", 0L, 0L, modelName)
+                }
+
+                val t0 = System.nanoTime()
+                val stream = rec.createStream()
+                try {
+                    stream.acceptWaveform(samples, sampleRate)
+                    rec.decode(stream)
+                    val text = rec.getResult(stream).text.trim()
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                    TranscriptionResult(
+                        text = text,
+                        inferenceMs = elapsedMs,
+                        audioDurationMs = audioMs,
+                        modelName = modelName,
+                    )
+                } finally {
+                    stream.release()
+                }
+            }
+        }
+
+    override suspend fun unload() = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            recognizer?.release()
+            recognizer = null
+            currentModel = null
+        }
+    }
+
+    private fun buildRecognizerConfig(model: InstalledAsrModel, numThreads: Int): OfflineRecognizerConfig {
+        val modelConfig = when (model.kind) {
+            AsrModelKind.MOONSHINE_V2 -> {
+                val base = model.path.trimEnd('/')
+                OfflineModelConfig(
+                    moonshine = OfflineMoonshineModelConfig(
+                        encoder = "$base/encoder_model.ort",
+                        mergedDecoder = "$base/decoder_model_merged.ort",
+                    ),
+                    tokens = "$base/tokens.txt",
+                    numThreads = numThreads,
+                    provider = "cpu",
+                    debug = false,
+                )
+            }
+
+            AsrModelKind.MOONSHINE_V1 -> {
+                val dir = File(model.path)
+                val files = dir.listFiles().orEmpty()
+                val preprocess = files.first { it.name.startsWith("preprocess") && it.name.endsWith(".onnx") }
+                val encode = files.first { it.name.startsWith("encode") && it.name.endsWith(".onnx") }
+                val uncached = files.first { it.name.startsWith("uncached_decode") && it.name.endsWith(".onnx") }
+                val cached = files.first { it.name.startsWith("cached_decode") && it.name.endsWith(".onnx") }
+                OfflineModelConfig(
+                    moonshine = OfflineMoonshineModelConfig(
+                        preprocessor = preprocess.absolutePath,
+                        encoder = encode.absolutePath,
+                        uncachedDecoder = uncached.absolutePath,
+                        cachedDecoder = cached.absolutePath,
+                    ),
+                    tokens = File(dir, "tokens.txt").absolutePath,
+                    numThreads = numThreads,
+                    provider = "cpu",
+                    debug = false,
+                )
+            }
+
+            AsrModelKind.PARAKEET_TDT -> {
+                val dir = File(model.path)
+                val files = dir.listFiles().orEmpty()
+                val encoder = files.first { it.name.startsWith("encoder") && it.name.endsWith(".onnx") }
+                val decoder = files.first { it.name.startsWith("decoder") && it.name.endsWith(".onnx") }
+                val joiner = files.first { it.name.startsWith("joiner") && it.name.endsWith(".onnx") }
+                OfflineModelConfig(
+                    transducer = OfflineTransducerModelConfig(
+                        encoder = encoder.absolutePath,
+                        decoder = decoder.absolutePath,
+                        joiner = joiner.absolutePath,
+                    ),
+                    tokens = File(dir, "tokens.txt").absolutePath,
+                    modelType = "nemo_transducer",
+                    numThreads = numThreads,
+                    provider = "cpu",
+                    debug = false,
+                )
+            }
+        }
+
+        return OfflineRecognizerConfig(
+            featConfig = FeatureConfig(sampleRate = 16_000, featureDim = 80),
+            modelConfig = modelConfig,
+            decodingMethod = "greedy_search",
+        )
+    }
+}

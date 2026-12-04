@@ -1,0 +1,407 @@
+package dev.chauveau.sotto.ime
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.chauveau.sotto.storage.CleanupMode
+import dev.chauveau.sotto.ui.theme.SottoColors
+import kotlin.math.abs
+
+enum class ImePhase {
+    IDLE,
+    LISTENING_HANDS_FREE,
+    LISTENING_HOLD,
+    PROCESSING,
+    NO_PERMISSION,
+    ERROR,
+}
+
+data class ImeUiState(
+    val phase: ImePhase = ImePhase.IDLE,
+    val statusLine: String = "Tap to talk or hold",
+    val modelLabel: String = "Moonshine v2",
+    val cleanupMode: CleanupMode = CleanupMode.FAST,
+    val hasSmartModel: Boolean = false,
+    val isPasswordField: Boolean = false,
+    val canUndo: Boolean = false,
+    val lastTimingBadge: String? = null,
+)
+
+@Composable
+fun VoiceImeSheet(
+    state: ImeUiState,
+    amplitude: Float,
+    onTapMic: () -> Unit,
+    onHoldStart: () -> Unit,
+    onHoldRelease: () -> Unit,
+    onCancel: () -> Unit,
+    onToggleCleanupMode: () -> Unit,
+    onUndo: () -> Unit,
+    onBackspace: () -> Unit,
+    onEnter: () -> Unit,
+    onSwitchKeyboard: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val isListening = state.phase == ImePhase.LISTENING_HANDS_FREE || state.phase == ImePhase.LISTENING_HOLD
+    val isProcessing = state.phase == ImePhase.PROCESSING
+
+    val barCount = 19
+    val barHistory = remember { mutableStateListOf<Float>().apply { repeat(barCount) { add(0.08f) } } }
+    LaunchedEffect(amplitude, isListening) {
+        if (isListening) {
+            barHistory.removeAt(0)
+            barHistory.add(amplitude.coerceIn(0.08f, 1f))
+        } else {
+            for (i in 0 until barCount) barHistory[i] = 0.08f
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SottoColors.Background)
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        // Top status bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                isListening -> SottoColors.Accent
+                                isProcessing -> SottoColors.Indigo
+                                state.phase == ImePhase.ERROR || state.phase == ImePhase.NO_PERMISSION -> SottoColors.Danger
+                                else -> SottoColors.Success
+                            },
+                        ),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = state.statusLine,
+                    color = SottoColors.Foreground,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (state.isPasswordField) {
+                    StatusChip(text = "Private", accent = false)
+                } else {
+                    val smartActive = state.cleanupMode == CleanupMode.SMART && state.hasSmartModel
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (smartActive) SottoColors.AccentSoft else SottoColors.Surface)
+                            .border(
+                                1.dp,
+                                if (smartActive) SottoColors.Accent else SottoColors.Border,
+                                RoundedCornerShape(999.dp),
+                            )
+                            .clickable(onClick = onToggleCleanupMode)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (smartActive) {
+                            Icon(
+                                Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = SottoColors.Accent,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = if (smartActive) "Smart" else "Fast",
+                            color = if (smartActive) SottoColors.Accent else SottoColors.Muted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+
+                IconButton(onClick = onOpenSettings, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Rounded.Settings,
+                        contentDescription = "Sotto settings",
+                        tint = SottoColors.Muted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Live waveform strip
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+        ) {
+            val mid = barCount / 2f
+            for (i in 0 until barCount) {
+                val centerWeight = 1f - (abs(i - mid) / mid) * 0.45f
+                val targetHeight by animateDpAsState(
+                    targetValue = (6f + barHistory[i] * centerWeight * 26f).dp,
+                    animationSpec = tween(durationMillis = 70),
+                    label = "bar$i",
+                )
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(targetHeight)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(if (isListening) SottoColors.Accent else SottoColors.Border),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // Center microphone control + cancel / undo controls
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            // Left button: Cancel while listening, otherwise Undo last dictation
+            if (isListening) {
+                SmallActionPill(
+                    icon = Icons.Rounded.Close,
+                    label = "Cancel",
+                    enabled = true,
+                    onClick = onCancel,
+                )
+            } else {
+                SmallActionPill(
+                    icon = Icons.AutoMirrored.Rounded.Undo,
+                    label = "Undo",
+                    enabled = state.canUndo && !isProcessing,
+                    onClick = onUndo,
+                )
+            }
+
+            // Primary Mic button: supports both tap-to-toggle and press-and-hold
+            val micBg by animateColorAsState(
+                targetValue = when {
+                    isListening -> SottoColors.Accent
+                    isProcessing -> SottoColors.SurfaceElevated
+                    else -> SottoColors.Foreground
+                },
+                label = "micBg",
+            )
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(micBg)
+                    .border(
+                        width = if (isListening) 3.dp else 1.dp,
+                        color = if (isListening) SottoColors.AccentSoft else SottoColors.Border,
+                        shape = CircleShape,
+                    )
+                    .pointerInput(state.phase) {
+                        detectTapGestures(
+                            onTap = { if (!isProcessing) onTapMic() },
+                            onLongPress = {
+                                if (state.phase == ImePhase.IDLE) {
+                                    onHoldStart()
+                                }
+                            },
+                            onPress = {
+                                tryAwaitRelease()
+                                if (state.phase == ImePhase.LISTENING_HOLD) {
+                                    onHoldRelease()
+                                }
+                            },
+                        )
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    isProcessing -> CircularProgressIndicator(
+                        color = SottoColors.Accent,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(28.dp),
+                    )
+                    isListening -> Icon(
+                        Icons.Rounded.Stop,
+                        contentDescription = "Stop dictation",
+                        tint = Color(0xFF111111),
+                        modifier = Modifier.size(32.dp),
+                    )
+                    else -> Icon(
+                        Icons.Rounded.Mic,
+                        contentDescription = "Start dictation",
+                        tint = Color(0xFF111111),
+                        modifier = Modifier.size(32.dp),
+                    )
+                }
+            }
+
+            // Right button: Backspace
+            SmallActionPill(
+                icon = Icons.AutoMirrored.Rounded.Backspace,
+                label = "Delete",
+                enabled = !isProcessing,
+                onClick = onBackspace,
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // Bottom utility bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SottoColors.Surface)
+                    .clickable(onClick = onSwitchKeyboard)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.Keyboard,
+                    contentDescription = "Switch keyboard",
+                    tint = SottoColors.Foreground,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Keyboard", color = SottoColors.Foreground, fontSize = 12.sp)
+            }
+
+            Text(
+                text = state.lastTimingBadge ?: state.modelLabel,
+                color = SottoColors.Muted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SottoColors.Surface)
+                    .clickable(onClick = onEnter)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Rounded.KeyboardReturn,
+                    contentDescription = "Enter",
+                    tint = SottoColors.Foreground,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmallActionPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (enabled) SottoColors.Foreground else SottoColors.Border,
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            color = if (enabled) SottoColors.Muted else SottoColors.Border,
+            fontSize = 11.sp,
+        )
+    }
+}
+
+@Composable
+private fun StatusChip(text: String, accent: Boolean) {
+    Text(
+        text = text,
+        color = if (accent) SottoColors.Accent else SottoColors.Muted,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(SottoColors.Surface)
+            .border(1.dp, SottoColors.Border, RoundedCornerShape(999.dp))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    )
+}

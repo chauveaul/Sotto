@@ -1,0 +1,3 @@
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class dev.chauveau.sotto.cleanup.LlamaNativeBridge { *; }
+-keep class dev.chauveau.sotto.storage.** { *; }

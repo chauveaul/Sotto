@@ -1,0 +1,17 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/*/build
+/captures
+.externalNativeBuild
+.cxx
+*.jks
+*.keystore
+
+# Large third-party binaries & models fetched via scripts/fetch-deps.sh
+/libs/*.aar
+/app/src/main/assets/models/
+/third_party/llama.cpp/

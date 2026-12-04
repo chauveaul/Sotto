@@ -1,0 +1,1 @@
+-keep class dev.chauveau.sotto.cleanup.LlamaNativeBridge { *; }

@@ -1,0 +1,273 @@
+package dev.chauveau.sotto.storage
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
+
+sealed class ImportResult {
+    data class AsrImported(val model: InstalledAsrModel) : ImportResult()
+    data class LlmImported(val model: InstalledLlmModel) : ImportResult()
+    data class Error(val message: String) : ImportResult()
+}
+
+/**
+ * Offline Storage Access Framework (SAF) model importer.
+ * Imports sherpa-onnx ASR archives (.tar.bz2 / .tar.gz / .tar) and llama.cpp .gguf models
+ * strictly from local device storage with zero network permission.
+ */
+class SafModelImporter(context: Context) {
+    private val appContext = context.applicationContext
+    private val asrRoot = File(appContext.filesDir, "models/asr")
+    private val llmRoot = File(appContext.filesDir, "models/llm")
+
+    suspend fun importFromUri(
+        uri: Uri,
+        onProgress: (String) -> Unit = {},
+    ): ImportResult = withContext(Dispatchers.IO) {
+        val fileName = resolveDisplayName(uri) ?: return@withContext ImportResult.Error(
+            "Unable to read selected file name.",
+        )
+        val lower = fileName.lowercase()
+
+        when {
+            lower.endsWith(".gguf") -> importGguf(uri, fileName, onProgress)
+            lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") ||
+                lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ||
+                lower.endsWith(".tar") -> importAsrArchive(uri, fileName, onProgress)
+            else -> ImportResult.Error(
+                "Unsupported file \"$fileName\". Select a sherpa-onnx .tar.bz2/.tar.gz archive or a .gguf LLM file.",
+            )
+        }
+    }
+
+    private fun importGguf(
+        uri: Uri,
+        fileName: String,
+        onProgress: (String) -> Unit,
+    ): ImportResult {
+        llmRoot.mkdirs()
+        val id = sanitizeId(fileName.removeSuffix(".gguf"))
+        val destFile = File(llmRoot, "$id.gguf")
+        val tmpFile = File(llmRoot, "$id.gguf.part")
+
+        onProgress("Importing $fileName...")
+        val digest = MessageDigest.getInstance("SHA-256")
+        var totalBytes = 0L
+
+        try {
+            val rawStream = appContext.contentResolver.openInputStream(uri)
+                ?: return ImportResult.Error("Cannot open selected file.")
+
+            rawStream.use { input ->
+                val buffered = BufferedInputStream(input, 64 * 1024)
+                buffered.mark(4)
+                val magic = ByteArray(4)
+                val readMagic = buffered.read(magic)
+                if (readMagic < 4 || String(magic, Charsets.US_ASCII) != "GGUF") {
+                    return ImportResult.Error("Selected file is not a valid GGUF model (missing GGUF header).")
+                }
+                buffered.reset()
+
+                DigestInputStream(buffered, digest).use { dis ->
+                    FileOutputStream(tmpFile).use { fos ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = dis.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                            totalBytes += n
+                        }
+                    }
+                }
+            }
+
+            if (destFile.exists()) destFile.delete()
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+
+            val sha = digest.digest().toHex()
+            val displayName = fileName.removeSuffix(".gguf").replace('_', ' ').replace('-', ' ')
+            return ImportResult.LlmImported(
+                InstalledLlmModel(
+                    id = "llm-$id",
+                    displayName = displayName,
+                    filePath = destFile.absolutePath,
+                    sizeBytes = totalBytes,
+                    sha256 = sha,
+                ),
+            )
+        } catch (t: Throwable) {
+            tmpFile.delete()
+            return ImportResult.Error("Failed to import GGUF model: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private fun importAsrArchive(
+        uri: Uri,
+        fileName: String,
+        onProgress: (String) -> Unit,
+    ): ImportResult {
+        asrRoot.mkdirs()
+        val baseId = sanitizeId(
+            fileName
+                .removeSuffix(".tar.bz2")
+                .removeSuffix(".tbz2")
+                .removeSuffix(".tar.gz")
+                .removeSuffix(".tgz")
+                .removeSuffix(".tar"),
+        )
+        val stagingDir = File(asrRoot, ".staging-$baseId-${System.currentTimeMillis()}")
+        val finalDir = File(asrRoot, baseId)
+
+        onProgress("Extracting $fileName...")
+        val digest = MessageDigest.getInstance("SHA-256")
+        var extractedBytes = 0L
+
+        try {
+            stagingDir.mkdirs()
+            val rawStream = appContext.contentResolver.openInputStream(uri)
+                ?: return ImportResult.Error("Cannot open selected archive.")
+
+            rawStream.use { input ->
+                val dis = DigestInputStream(BufferedInputStream(input, 64 * 1024), digest)
+                val decompressed: InputStream = when {
+                    fileName.lowercase().endsWith(".bz2") || fileName.lowercase().endsWith(".tbz2") ->
+                        BZip2CompressorInputStream(dis)
+                    fileName.lowercase().endsWith(".gz") || fileName.lowercase().endsWith(".tgz") ->
+                        GzipCompressorInputStream(dis)
+                    else -> dis
+                }
+
+                TarArchiveInputStream(decompressed).use { tar ->
+                    val canonicalRoot = stagingDir.canonicalPath + File.separator
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val entry = tar.nextEntry ?: break
+                        if (entry.isDirectory) continue
+                        val outFile = File(stagingDir, entry.name)
+                        if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
+                            throw SecurityException("Blocked path traversal entry: ${entry.name}")
+                        }
+                        // Skip test wavs to save storage
+                        if (entry.name.contains("test_wavs/")) continue
+                        outFile.parentFile?.mkdirs()
+                        FileOutputStream(outFile).use { fos ->
+                            while (true) {
+                                val n = tar.read(buf)
+                                if (n <= 0) break
+                                fos.write(buf, 0, n)
+                                extractedBytes += n
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Unwrap single top-level directory common in sherpa-onnx tarballs
+            val children = stagingDir.listFiles().orEmpty()
+            val modelSourceDir = if (children.size == 1 && children[0].isDirectory) {
+                children[0]
+            } else {
+                stagingDir
+            }
+
+            val detectedKind = detectAsrModelKind(modelSourceDir)
+                ?: run {
+                    stagingDir.deleteRecursively()
+                    return ImportResult.Error(
+                        "Archive did not contain a recognized Parakeet TDT or Moonshine model (missing tokens.txt or model weights).",
+                    )
+                }
+
+            if (finalDir.exists()) finalDir.deleteRecursively()
+            if (!modelSourceDir.renameTo(finalDir)) {
+                modelSourceDir.copyRecursively(finalDir, overwrite = true)
+            }
+            stagingDir.deleteRecursively()
+
+            val sha = digest.digest().toHex()
+            val label = buildDisplayName(baseId, detectedKind)
+            return ImportResult.AsrImported(
+                InstalledAsrModel(
+                    id = "asr-$baseId",
+                    displayName = label,
+                    kind = detectedKind,
+                    isBundled = false,
+                    path = finalDir.absolutePath,
+                    sizeBytes = extractedBytes,
+                    sha256 = sha,
+                ),
+            )
+        } catch (t: Throwable) {
+            stagingDir.deleteRecursively()
+            return ImportResult.Error("Failed to import ASR archive: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private fun detectAsrModelKind(dir: File): AsrModelKind? {
+        val names = dir.listFiles().orEmpty().map { it.name }.toSet()
+        if ("tokens.txt" !in names) return null
+
+        val hasMoonshineV2 = "encoder_model.ort" in names && "decoder_model_merged.ort" in names
+        if (hasMoonshineV2) return AsrModelKind.MOONSHINE_V2
+
+        val hasMoonshineV1 = names.any { it.startsWith("preprocess") && it.endsWith(".onnx") } &&
+            names.any { it.startsWith("encode") && it.endsWith(".onnx") } &&
+            names.any { it.startsWith("uncached_decode") && it.endsWith(".onnx") } &&
+            names.any { it.startsWith("cached_decode") && it.endsWith(".onnx") }
+        if (hasMoonshineV1) return AsrModelKind.MOONSHINE_V1
+
+        val hasTransducer = names.any { it.startsWith("encoder") && it.endsWith(".onnx") } &&
+            names.any { it.startsWith("decoder") && it.endsWith(".onnx") } &&
+            names.any { it.startsWith("joiner") && it.endsWith(".onnx") }
+        if (hasTransducer) return AsrModelKind.PARAKEET_TDT
+
+        return null
+    }
+
+    private fun buildDisplayName(id: String, kind: AsrModelKind): String {
+        val clean = id
+            .removePrefix("sherpa-onnx-")
+            .removePrefix("nemo-")
+            .replace('-', ' ')
+            .replaceFirstChar { it.uppercase() }
+        val suffix = when (kind) {
+            AsrModelKind.PARAKEET_TDT -> "Parakeet TDT"
+            AsrModelKind.MOONSHINE_V2 -> "Moonshine v2"
+            AsrModelKind.MOONSHINE_V1 -> "Moonshine v1"
+        }
+        return if (clean.contains("parakeet", ignoreCase = true) || clean.contains("moonshine", ignoreCase = true)) {
+            clean
+        } else {
+            "$clean ($suffix)"
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) return c.getString(idx)
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun sanitizeId(raw: String): String =
+        raw.lowercase().replace(Regex("[^a-z0-9._-]+"), "-").trim('-').ifEmpty { "model" }
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+}

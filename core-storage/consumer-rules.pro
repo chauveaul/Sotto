@@ -1,0 +1,2 @@
+-keepattributes *Annotation*
+-keep class dev.chauveau.sotto.storage.** { *; }

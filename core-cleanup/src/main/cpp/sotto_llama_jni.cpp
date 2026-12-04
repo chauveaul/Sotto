@@ -1,0 +1,275 @@
+#include <jni.h>
+#include <android/log.h>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#if SOTTO_HAS_LLAMA
+#include "llama.h"
+#endif
+
+#define LOG_TAG "SottoLlama"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+#if SOTTO_HAS_LLAMA
+struct LlamaSession {
+    llama_model * model = nullptr;
+    llama_context * ctx = nullptr;
+    const llama_vocab * vocab = nullptr;
+    std::string model_path;
+    std::mutex mutex;
+};
+
+LlamaSession g_session;
+std::once_flag g_backend_once;
+
+void unload_locked() {
+    if (g_session.ctx != nullptr) {
+        llama_free(g_session.ctx);
+        g_session.ctx = nullptr;
+    }
+    if (g_session.model != nullptr) {
+        llama_model_free(g_session.model);
+        g_session.model = nullptr;
+    }
+    g_session.vocab = nullptr;
+    g_session.model_path.clear();
+}
+
+std::string build_prompt(const llama_model * model, const std::string & system_prompt, const std::string & user_text) {
+    const char * tmpl = llama_model_chat_template(model, nullptr);
+    llama_chat_message msgs[2];
+    msgs[0].role = "system";
+    msgs[0].content = system_prompt.c_str();
+    msgs[1].role = "user";
+    msgs[1].content = user_text.c_str();
+
+    std::vector<char> buf((system_prompt.size() + user_text.size()) * 2 + 256);
+    int32_t needed = llama_chat_apply_template(
+        tmpl != nullptr ? tmpl : "chatml",
+        msgs,
+        2,
+        true,
+        buf.data(),
+        static_cast<int32_t>(buf.size())
+    );
+    if (needed > static_cast<int32_t>(buf.size())) {
+        buf.resize(static_cast<size_t>(needed) + 1);
+        needed = llama_chat_apply_template(
+            tmpl != nullptr ? tmpl : "chatml",
+            msgs,
+            2,
+            true,
+            buf.data(),
+            static_cast<int32_t>(buf.size())
+        );
+    }
+    if (needed > 0) {
+        return std::string(buf.data(), static_cast<size_t>(needed));
+    }
+
+    // Fallback ChatML template if model has an unrecognized template
+    return "<|im_start|>system\n" + system_prompt +
+           "<|im_end|>\n<|im_start|>user\n" + user_text +
+           "<|im_end|>\n<|im_start|>assistant\n";
+}
+#endif
+
+std::string jstring_to_utf8(JNIEnv * env, jstring s) {
+    if (s == nullptr) return {};
+    const char * chars = env->GetStringUTFChars(s, nullptr);
+    if (chars == nullptr) return {};
+    std::string out(chars);
+    env->ReleaseStringUTFChars(s, chars);
+    return out;
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_chauveau_sotto_cleanup_LlamaNativeBridge_nativeIsCompiledWithLlama(
+    JNIEnv * /*env*/,
+    jobject /*thiz*/
+) {
+#if SOTTO_HAS_LLAMA
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_chauveau_sotto_cleanup_LlamaNativeBridge_nativeLoadModel(
+    JNIEnv * env,
+    jobject /*thiz*/,
+    jstring modelPath,
+    jint nThreads
+) {
+#if SOTTO_HAS_LLAMA
+    std::call_once(g_backend_once, []() { llama_backend_init(); });
+
+    std::string path = jstring_to_utf8(env, modelPath);
+    if (path.empty()) return JNI_FALSE;
+
+    std::lock_guard<std::mutex> lock(g_session.mutex);
+    if (g_session.ctx != nullptr && g_session.model_path == path) {
+        return JNI_TRUE;
+    }
+
+    unload_locked();
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+
+    llama_model * model = llama_model_load_from_file(path.c_str(), mparams);
+    if (model == nullptr) {
+        LOGE("Failed to load GGUF model at %s", path.c_str());
+        return JNI_FALSE;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 1024;
+    cparams.n_batch = 256;
+    cparams.n_threads = nThreads > 0 ? nThreads : 4;
+    cparams.n_threads_batch = cparams.n_threads;
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (ctx == nullptr) {
+        LOGE("Failed to create llama_context");
+        llama_model_free(model);
+        return JNI_FALSE;
+    }
+
+    g_session.model = model;
+    g_session.ctx = ctx;
+    g_session.vocab = llama_model_get_vocab(model);
+    g_session.model_path = path;
+    LOGI("Loaded GGUF model: %s", path.c_str());
+    return JNI_TRUE;
+#else
+    (void) env;
+    (void) modelPath;
+    (void) nThreads;
+    return JNI_FALSE;
+#endif
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_chauveau_sotto_cleanup_LlamaNativeBridge_nativeUnloadModel(
+    JNIEnv * /*env*/,
+    jobject /*thiz*/
+) {
+#if SOTTO_HAS_LLAMA
+    std::lock_guard<std::mutex> lock(g_session.mutex);
+    unload_locked();
+    LOGI("Unloaded GGUF model");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_chauveau_sotto_cleanup_LlamaNativeBridge_nativeRewrite(
+    JNIEnv * env,
+    jobject /*thiz*/,
+    jstring systemPrompt,
+    jstring userText,
+    jint maxTokens,
+    jlong timeoutMs
+) {
+#if SOTTO_HAS_LLAMA
+    std::lock_guard<std::mutex> lock(g_session.mutex);
+    if (g_session.ctx == nullptr || g_session.model == nullptr || g_session.vocab == nullptr) {
+        return nullptr;
+    }
+
+    const std::string sys = jstring_to_utf8(env, systemPrompt);
+    const std::string usr = jstring_to_utf8(env, userText);
+    if (usr.empty()) return env->NewStringUTF("");
+
+    const std::string prompt = build_prompt(g_session.model, sys, usr);
+
+    llama_memory_clear(llama_get_memory(g_session.ctx), true);
+
+    const int32_t max_prompt_tokens = 768;
+    std::vector<llama_token> tokens(max_prompt_tokens);
+    int32_t n_tokens = llama_tokenize(
+        g_session.vocab,
+        prompt.c_str(),
+        static_cast<int32_t>(prompt.size()),
+        tokens.data(),
+        max_prompt_tokens,
+        true,
+        true
+    );
+    if (n_tokens <= 0) {
+        LOGE("Tokenization failed (code=%d)", n_tokens);
+        return nullptr;
+    }
+    tokens.resize(static_cast<size_t>(n_tokens));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 4500);
+
+    // Evaluate prompt in chunks matching n_batch
+    const int32_t chunk_size = 256;
+    for (int32_t offset = 0; offset < n_tokens; offset += chunk_size) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            LOGE("Prompt eval exceeded timeout");
+            return nullptr;
+        }
+        int32_t cur = std::min(chunk_size, n_tokens - offset);
+        llama_batch batch = llama_batch_get_one(tokens.data() + offset, cur);
+        if (llama_decode(g_session.ctx, batch) != 0) {
+            LOGE("Prompt llama_decode failed");
+            return nullptr;
+        }
+    }
+
+    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    llama_sampler * smpl = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.1f));
+    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+
+    std::string output;
+    const int32_t limit = maxTokens > 0 ? maxTokens : 160;
+    char piece_buf[128];
+
+    for (int32_t step = 0; step < limit; ++step) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            LOGI("Rewrite hit timeout at token %d", step);
+            llama_sampler_free(smpl);
+            return nullptr;
+        }
+
+        llama_token id = llama_sampler_sample(smpl, g_session.ctx, -1);
+        if (llama_vocab_is_eog(g_session.vocab, id)) {
+            break;
+        }
+
+        int32_t n = llama_token_to_piece(g_session.vocab, id, piece_buf, sizeof(piece_buf), 0, false);
+        if (n > 0) {
+            output.append(piece_buf, static_cast<size_t>(n));
+        }
+
+        llama_batch next = llama_batch_get_one(&id, 1);
+        if (llama_decode(g_session.ctx, next) != 0) {
+            LOGE("Token llama_decode failed at step %d", step);
+            llama_sampler_free(smpl);
+            return nullptr;
+        }
+    }
+
+    llama_sampler_free(smpl);
+    return env->NewStringUTF(output.c_str());
+#else
+    (void) env;
+    (void) systemPrompt;
+    (void) userText;
+    (void) maxTokens;
+    (void) timeoutMs;
+    return nullptr;
+#endif
+}

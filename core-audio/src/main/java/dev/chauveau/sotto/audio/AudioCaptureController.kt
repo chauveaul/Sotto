@@ -1,0 +1,229 @@
+package dev.chauveau.sotto.audio
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.sqrt
+
+data class RecordedAudio(
+    val samples: FloatArray,
+    val durationMs: Long,
+    val vadTrimmed: Boolean,
+)
+
+/**
+ * Captures 16 kHz mono PCM16 audio via [MediaRecorder.AudioSource.VOICE_RECOGNITION],
+ * tracks live RMS amplitude for the waveform UI, and optionally uses [SileroVadProcessor]
+ * to trim silence and auto-stop in hands-free mode.
+ */
+class AudioCaptureController(context: Context) {
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(AudioManager::class.java)
+
+    private val _amplitude = MutableStateFlow(0f)
+    val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
+
+    private val _isRecording = MutableStateFlow(false)
+    val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
+
+    private var recordJob: Job? = null
+    private var audioRecord: AudioRecord? = null
+    private var focusRequest: AudioFocusRequest? = null
+
+    private val rawLock = Any()
+    private var rawChunks = ArrayList<FloatArray>(64)
+    private var rawTotalSamples = 0
+    private var activeVad: SileroVadProcessor? = null
+    private var startedAtMs = 0L
+
+    @SuppressLint("MissingPermission")
+    fun start(
+        scope: CoroutineScope,
+        vad: SileroVadProcessor?,
+        autoStopOnSilence: Boolean,
+        silenceTimeoutMs: Int,
+        onAutoStop: () -> Unit = {},
+    ): Boolean {
+        if (_isRecording.value) return true
+
+        val minBufBytes = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(FRAME_SAMPLES * 2)
+
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBufBytes * 4,
+            )
+        } catch (_: SecurityException) {
+            return false
+        }
+
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return false
+        }
+
+        synchronized(rawLock) {
+            rawChunks.clear()
+            rawTotalSamples = 0
+        }
+        vad?.reset()
+        activeVad = vad
+        audioRecord = recorder
+        startedAtMs = System.currentTimeMillis()
+
+        requestTransientAudioFocus()
+        recorder.startRecording()
+        _isRecording.value = true
+
+        recordJob = scope.launch(Dispatchers.IO) {
+            val pcmBuf = ShortArray(FRAME_SAMPLES)
+            var heardSpeech = false
+            var lastSpeechMs = System.currentTimeMillis()
+            var autoStopFired = false
+
+            while (isActive && _isRecording.value) {
+                val read = recorder.read(pcmBuf, 0, pcmBuf.size)
+                if (read <= 0) continue
+
+                val floats = FloatArray(read)
+                var sumSq = 0.0
+                for (i in 0 until read) {
+                    val v = pcmBuf[i] / 32768.0f
+                    floats[i] = v
+                    sumSq += v * v
+                }
+
+                val rms = sqrt(sumSq / read).toFloat()
+                // Smooth perceptual gain for waveform bars
+                val normalized = (rms * 5.5f).coerceIn(0f, 1f)
+                _amplitude.value = normalized
+
+                synchronized(rawLock) {
+                    if (rawTotalSamples + read <= MAX_RECORDING_SAMPLES) {
+                        rawChunks.add(floats)
+                        rawTotalSamples += read
+                    }
+                }
+
+                val now = System.currentTimeMillis()
+                val speechNow = if (vad != null) {
+                    vad.acceptSamples(floats, read)
+                } else {
+                    rms > 0.015f
+                }
+
+                if (speechNow) {
+                    heardSpeech = true
+                    lastSpeechMs = now
+                } else if (autoStopOnSilence && heardSpeech && !autoStopFired) {
+                    val silentFor = now - lastSpeechMs
+                    if (silentFor >= silenceTimeoutMs) {
+                        autoStopFired = true
+                        onAutoStop()
+                        break
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    suspend fun stopAndCollect(): RecordedAudio {
+        _isRecording.value = false
+        _amplitude.value = 0f
+
+        val job = recordJob
+        recordJob = null
+
+        audioRecord?.let { rec ->
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+        }
+        audioRecord = null
+        job?.join()
+        abandonAudioFocus()
+
+        val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+        val vadSamples = activeVad?.flushAndCollectSpeech()
+        if (vadSamples != null && vadSamples.size >= MIN_SPEECH_SAMPLES) {
+            return RecordedAudio(samples = vadSamples, durationMs = durationMs, vadTrimmed = true)
+        }
+
+        // Fallback to raw capture if VAD filtered out very short utterances
+        val raw = synchronized(rawLock) {
+            val out = FloatArray(rawTotalSamples)
+            var pos = 0
+            for (chunk in rawChunks) {
+                System.arraycopy(chunk, 0, out, pos, chunk.size)
+                pos += chunk.size
+            }
+            rawChunks.clear()
+            rawTotalSamples = 0
+            out
+        }
+        return RecordedAudio(samples = raw, durationMs = durationMs, vadTrimmed = false)
+    }
+
+    fun cancel() {
+        _isRecording.value = false
+        _amplitude.value = 0f
+        recordJob?.cancel()
+        recordJob = null
+        audioRecord?.let { rec ->
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+        }
+        audioRecord = null
+        abandonAudioFocus()
+        synchronized(rawLock) {
+            rawChunks.clear()
+            rawTotalSamples = 0
+        }
+        activeVad?.reset()
+    }
+
+    private fun requestTransientAudioFocus() {
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .build()
+        focusRequest = req
+        audioManager?.requestAudioFocus(req)
+    }
+
+    private fun abandonAudioFocus() {
+        focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        focusRequest = null
+    }
+
+    companion object {
+        const val SAMPLE_RATE = 16_000
+        const val FRAME_SAMPLES = 512 // 32 ms
+        private const val MIN_SPEECH_SAMPLES = SAMPLE_RATE / 5 // 200 ms
+        private const val MAX_RECORDING_SAMPLES = SAMPLE_RATE * 120 // 2 min cap
+    }
+}

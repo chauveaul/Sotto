@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 data class RecordedAudio(
@@ -166,7 +167,11 @@ class AudioCaptureController(context: Context) {
         val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
         val vadSamples = activeVad?.flushAndCollectSpeech()
         if (vadSamples != null && vadSamples.size >= MIN_SPEECH_SAMPLES) {
-            return RecordedAudio(samples = vadSamples, durationMs = durationMs, vadTrimmed = true)
+            return RecordedAudio(
+                samples = normalizeQuietSpeech(vadSamples),
+                durationMs = durationMs,
+                vadTrimmed = true,
+            )
         }
 
         // Fallback to raw capture if VAD filtered out very short utterances
@@ -181,7 +186,11 @@ class AudioCaptureController(context: Context) {
             rawTotalSamples = 0
             out
         }
-        return RecordedAudio(samples = raw, durationMs = durationMs, vadTrimmed = false)
+        return RecordedAudio(
+            samples = normalizeQuietSpeech(raw),
+            durationMs = durationMs,
+            vadTrimmed = false,
+        )
     }
 
     fun cancel() {
@@ -225,5 +234,27 @@ class AudioCaptureController(context: Context) {
         const val FRAME_SAMPLES = 512 // 32 ms
         private const val MIN_SPEECH_SAMPLES = SAMPLE_RATE / 5 // 200 ms
         private const val MAX_RECORDING_SAMPLES = SAMPLE_RATE * 120 // 2 min cap
+
+        /**
+         * VOICE_RECOGNITION disables Android's AGC, so quiet speech can sit around 0.03-0.08 peak.
+         * Gently normalize toward 0.85 peak (capped at +18 dB / 8x) so ASR gets crisp dynamics
+         * without blowing up background hiss on empty clips.
+         */
+        internal fun normalizeQuietSpeech(samples: FloatArray): FloatArray {
+            if (samples.isEmpty()) return samples
+            var peak = 0f
+            for (s in samples) {
+                val a = abs(s)
+                if (a > peak) peak = a
+            }
+            // Ignore near-silence so we don't amplify pure mic floor noise
+            if (peak < 0.008f || peak >= 0.80f) return samples
+            val gain = (0.85f / peak).coerceAtMost(8.0f)
+            val out = FloatArray(samples.size)
+            for (i in samples.indices) {
+                out[i] = (samples[i] * gain).coerceIn(-0.98f, 0.98f)
+            }
+            return out
+        }
     }
 }

@@ -23,9 +23,9 @@ class SileroVadProcessor(
     init {
         val silero = SileroVadModelConfig(
             model = modelAssetPath,
-            threshold = 0.45f,
+            threshold = 0.32f,
             minSilenceDuration = minSilenceDurationSec,
-            minSpeechDuration = 0.2f,
+            minSpeechDuration = 0.12f,
             windowSize = windowSize,
             maxSpeechDuration = 30.0f,
         )
@@ -77,10 +77,11 @@ class SileroVadProcessor(
         }
         if (total == 0) return FloatArray(0)
 
-        // Insert a short 120 ms pause between separate VAD segments so ASR preserves boundaries
-        val gap = (AudioCaptureController.SAMPLE_RATE * 0.12f).toInt()
-        val out = FloatArray(total + gap * (segments.size - 1))
-        var pos = 0
+        // Pad start/end by 200 ms and separate segments by 160 ms so ASR encoders don't clip soft consonants
+        val edgePad = (AudioCaptureController.SAMPLE_RATE * 0.20f).toInt()
+        val gap = (AudioCaptureController.SAMPLE_RATE * 0.16f).toInt()
+        val out = FloatArray(edgePad * 2 + total + gap * (segments.size - 1))
+        var pos = edgePad
         segments.forEachIndexed { i, seg ->
             System.arraycopy(seg, 0, out, pos, seg.size)
             pos += seg.size

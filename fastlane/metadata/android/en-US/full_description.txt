@@ -1,0 +1,12 @@
+Sotto is a zero-network, fully local two-stage voice dictation app for Android and GrapheneOS. It declares only RECORD_AUDIO permission — INTERNET and ACCESS_NETWORK_STATE are explicitly stripped from the manifest.
+
+Features:
+* Zero network permission: no telemetry, no analytics, no cloud speech APIs.
+* System-wide Voice Input: works both as a Voice Keyboard (InputMethodService) and as Android's system Speech Recognizer (RecognitionService / ACTION_RECOGNIZE_SPEECH) from HeliBoard, FlorisBoard, Vanadium, or OsmAnd.
+* Works out of the box with bundled Silero VAD v5 and Moonshine v2 Tiny EN.
+* Tuned for quiet ("sotto voce") speech with capped gain normalization and automatic <=24 s VAD chunking for long dictations.
+* Optional SHA-256-verified model upgrades: import Moonshine v2 Base EN, NVIDIA Parakeet TDT 0.6B v2/v3 (25 languages), or local llama.cpp GGUF cleanup models (Qwen2.5, Qwen3, Gemma 3) directly from official GitHub / Hugging Face releases via Android's file picker.
+* Two-stage cleanup: instant Fast mode (filler removal, spoken punctuation, self-corrections, personal dictionary, voice snippets, Casual/Natural/Formal tone, Auto/lowercase/Preserve capitalization) plus optional local Smart LLM rewriting and Select-to-Rewrite.
+* Offline voice-note transcription: share .ogg, .m4a, .mp3, or .wav voice memos to Transcribe with Sotto.
+* Quick Settings tile ("Sotto Dictate") for dictating straight to the clipboard.
+* Automatic Bluetooth/USB/wired headset mic routing without Bluetooth permissions, password-field privacy guard, System/Dark/Light themes, and JSON backup for your vocabulary.

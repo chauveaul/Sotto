@@ -1,0 +1,1 @@
+Zero-network, fully local two-stage voice dictation for Android & GrapheneOS

@@ -2,6 +2,7 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.accrescent.bundletool)
 }
 
 android {
@@ -67,6 +68,12 @@ android {
         buildConfig = true
     }
 
+    // Omit Google's encrypted DependencyInfoBlock for F-Droid / IzzyOnDroid reproducible builds
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
     // Keep ONNX/ORT model assets uncompressed so native memory mapping works cleanly
     androidResources {
         noCompress += listOf("onnx", "ort", "gguf", "txt")
@@ -75,6 +82,18 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+}
+
+bundletool {
+    val keystorePath = System.getenv("SOTTO_KEYSTORE_PATH")
+    if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+        signingConfig {
+            storeFile = file(keystorePath)
+            storePassword = System.getenv("SOTTO_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("SOTTO_KEY_ALIAS")
+            keyPassword = System.getenv("SOTTO_KEY_PASSWORD")
         }
     }
 }

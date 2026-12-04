@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;27.1.12297006
+            cmake;3.22.1
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache fetched third-party deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/llama.cpp
+            sherpa-onnx/libs
+            app/src/main/assets/models
+          key: sotto-deps-${{ hashFiles('scripts/fetch-deps.sh') }}
+
+      - name: Fetch pinned dependencies
+        run: ./scripts/fetch-deps.sh
+
+      - name: Decode release keystore
+        env:
+          SOTTO_KEYSTORE_BASE64: ${{ secrets.SOTTO_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$SOTTO_KEYSTORE_BASE64" ]; then
+            echo "Missing SOTTO_KEYSTORE_BASE64 secret"
+            exit 1
+          fi
+          printf '%s' "$SOTTO_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/sotto-release.jks"
+          chmod 600 "$RUNNER_TEMP/sotto-release.jks"
+
+      - name: Run unit tests & build signed APK + Accrescent APKS
+        env:
+          SOTTO_KEYSTORE_PATH: ${{ runner.temp }}/sotto-release.jks
+          SOTTO_KEYSTORE_PASSWORD: ${{ secrets.SOTTO_KEYSTORE_PASSWORD }}
+          SOTTO_KEY_ALIAS: ${{ secrets.SOTTO_KEY_ALIAS }}
+          SOTTO_KEY_PASSWORD: ${{ secrets.SOTTO_KEY_PASSWORD }}
+        run: ./gradlew testDebugUnitTest assembleRelease buildApksRelease
+
+      - name: Audit zero-network permissions, 16 KB alignment & v2/v3 signature
+        run: |
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          ZIPALIGN="$ANDROID_HOME/build-tools/35.0.0/zipalign"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          APK="app/build/outputs/apk/release/app-release.apk"
+
+          PERMS=$("$AAPT2" dump permissions "$APK")
+          echo "$PERMS"
+          echo "$PERMS" | grep -q "android.permission.RECORD_AUDIO"
+          if echo "$PERMS" | grep -qE "android.permission.INTERNET|android.permission.ACCESS_NETWORK_STATE|android.permission.BLUETOOTH"; then
+            echo "FORBIDDEN PERMISSION FOUND!"
+            exit 1
+          fi
+
+          "$ZIPALIGN" -c -P 16 4 "$APK"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+
+      - name: Prepare release artifacts & SHA256SUMS.txt
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p release-artifacts
+          cp app/build/outputs/apk/release/app-release.apk "release-artifacts/sotto-${TAG}-arm64-v8a.apk"
+          cp app/build/outputs/apkset/release/app-release.apks "release-artifacts/sotto-${TAG}.apks"
+          (cd release-artifacts && sha256sum "sotto-${TAG}-arm64-v8a.apk" "sotto-${TAG}.apks" > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### Verification
+            - **Permissions (`aapt2` verified):** `android.permission.RECORD_AUDIO` only (zero `INTERNET`, zero `ACCESS_NETWORK_STATE`, zero `BLUETOOTH`).
+            - **16 KB page alignment (`zipalign -c -P 16`):** Verified for Pixel / GrapheneOS.
+            - **Signing certificate SHA-256:** `3E:A2:5F:99:E3:6D:3A:DA:54:4A:3A:36:CF:48:13:DE:A1:4F:57:83:A2:97:B7:4F:BC:A6:1F:76:39:CE:C5:52`
+
+            ### Artifacts
+            - **`sotto-${{ github.ref_name }}-arm64-v8a.apk`** — Direct install / Obtainium / IzzyOnDroid
+            - **`sotto-${{ github.ref_name }}.apks`** — Signed split APK set for Accrescent
+            - **`SHA256SUMS.txt`** — Artifact checksums
+          files: |
+            release-artifacts/sotto-${{ github.ref_name }}-arm64-v8a.apk
+            release-artifacts/sotto-${{ github.ref_name }}.apks
+            release-artifacts/SHA256SUMS.txt

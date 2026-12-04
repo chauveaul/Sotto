@@ -1,0 +1,8 @@
+Initial release of Sotto:
+- Zero-network privacy boundary (RECORD_AUDIO only; INTERNET stripped)
+- Bundled Silero VAD v5 + Moonshine v2 Tiny EN + quiet-speech normalization & <=24 s VAD chunking
+- Official model upgrade catalog with pinned SHA-256 verification and native libbz2 extraction (Moonshine v2 Base, Parakeet TDT 0.6B v2/v3, Qwen2.5/Qwen3/Gemma 3 GGUFs)
+- System-wide RecognitionService + ACTION_RECOGNIZE_SPEECH + Voice IME + Quick Settings clipboard tile
+- Offline voice-note transcription (Share audio to Sotto)
+- True Casual mode, Capitalization controls, Select-to-Rewrite, Bluetooth/headset mic routing, System/Dark/Light themes, and JSON vocabulary backup
+- 16 KB page-size aligned native libraries for Pixel / GrapheneOS

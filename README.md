@@ -1,9 +1,12 @@
+<p align="center"><img src="./fastlane/metadata/android/en-US/images/icon.png" width="112" alt="Sotto icon"></p>
+
 <h1 align="center">Sotto</h1>
 
 <p align="center">Zero-network, fully local two-stage voice dictation for Android and GrapheneOS.</p>
 
 <p align="center">
   <a href="https://github.com/chauveaul/Sotto/actions/workflows/ci.yml"><img src="https://github.com/chauveaul/Sotto/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/chauveaul/Sotto/releases"><img src="https://img.shields.io/github/v/release/chauveaul/Sotto" alt="Latest release"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/chauveaul/Sotto" alt="GPL-3.0 license"></a>
   <img src="https://img.shields.io/badge/permissions-RECORD__AUDIO%20only-3ddc84" alt="RECORD_AUDIO only">
   <img src="https://img.shields.io/badge/Android-10%2B%20%7C%2016%20KB%20pages-f5a623" alt="Android 10+ and 16 KB page aligned">
@@ -34,6 +37,18 @@ It works out of the box with a bundled English model and supports optional SHA-2
 
 - Android 10 (API 29) or later (`arm64-v8a`; `x86_64` supported for emulators). Tested on Pixel 8 Pro running GrapheneOS.
 - To build from source: JDK 17, Android SDK 35, Android NDK `27.1.12297006`, CMake `3.22.1`, `curl`, `tar`, and `git`.
+
+## Install
+
+**Obtainium (recommended on GrapheneOS):** Add `https://github.com/chauveaul/Sotto` in Obtainium to install and receive signed release updates automatically from GitHub Releases.
+
+**Direct APK:** Download `sotto-v*-arm64-v8a.apk` from [Releases](https://github.com/chauveaul/Sotto/releases) and verify its signing certificate SHA-256 fingerprint:
+
+```text
+3E:A2:5F:99:E3:6D:3A:DA:54:4A:3A:36:CF:48:13:DE:A1:4F:57:83:A2:97:B7:4F:BC:A6:1F:76:39:CE:C5:52
+```
+
+**Accrescent & F-Droid / IzzyOnDroid:** Each tagged release also publishes a signed split APK set (`sotto-v*.apks`) built via Accrescent's `bundletool` Gradle plugin, omits Google's encrypted `DependencyInfoBlock`, and includes complete Fastlane metadata in `fastlane/metadata/android/en-US/`.
 
 ## Build from source
 

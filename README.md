@@ -1,61 +1,140 @@
-# Sotto
+<h1 align="center">Sotto</h1>
 
-**Zero-network, fully local voice dictation for Android and GrapheneOS.**
+<p align="center">Zero-network, fully local two-stage voice dictation for Android and GrapheneOS.</p>
 
-Sotto (`dev.chauveau.sotto`) is a GPL-3.0 Android Voice Input Method (`InputMethodService`) inspired by Wispr Flow's two-stage dictation workflow, built to run 100% on-device with **`RECORD_AUDIO` as its only permission**.
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/chauveaul/Sotto" alt="GPL-3.0 license"></a>
+  <img src="https://img.shields.io/badge/permissions-RECORD__AUDIO%20only-3ddc84" alt="RECORD_AUDIO only">
+  <img src="https://img.shields.io/badge/Android-10%2B%20%7C%2016%20KB%20pages-f5a623" alt="Android 10+ and 16 KB page aligned">
+</p>
 
-- **Zero network permission:** `INTERNET` and `ACCESS_NETWORK_STATE` are explicitly stripped from the merged manifest.
-- **No Accessibility service, no screen overlay:** Integrates cleanly with Android keyboards (HeliBoard, FlorisBoard, AOSP) via `InputMethodService` and `InputConnection`.
-- **Works out of the box:** Bundles **Silero VAD v5** + **Moonshine v2 Tiny EN (quantized)** inside the APK.
-- **Upgrade models offline via SAF:** Import **NVIDIA Parakeet TDT 0.6B v2/v3** (`.tar.bz2`) for near-cloud accuracy and/or a quantized **`.gguf` LLM** (e.g. Qwen3-0.6B or Gemma 3 270M/1B Q4_K_M) for Wispr-style smart rewriting using Android's file picker.
+Sotto (`dev.chauveau.sotto`) is a voice Input Method (`InputMethodService`) built to run 100% on-device with **`RECORD_AUDIO` as its only Android permission**. It pairs fast local speech recognition (`sherpa-onnx` + Silero VAD v5) with a second-stage cleanup layer (instant rules or an optional local `llama.cpp` GGUF model) so you can speak naturally, pause, self-correct, and get clean, punctuated text in any app.
 
-## Architecture
+It works out of the box with a bundled English model and supports optional SHA-256-verified upgrades for higher accuracy or multilingual dictation without ever adding network permissions.
 
-Two-stage local pipeline:
+## Features
 
-1. **Stage 1: Audio Capture + VAD + ASR (`:core-audio`, `:core-asr`)**
-   - 16 kHz mono PCM16 capture via `VOICE_RECOGNITION` with live RMS waveform.
-   - `Silero VAD v5` trims leading/trailing silence and handles hands-free auto-endpointing.
-   - `sherpa-onnx` runs bundled Moonshine v2 Tiny EN or user-imported Moonshine v1 / Parakeet TDT 0.6B (`nemo_transducer`).
-2. **Stage 2: Smart Cleanup (`:core-cleanup`)**
-   - **Fast mode (default, ~0 ms):** Filler-word removal, spoken punctuation commands, simple self-corrections (`"actually wait make it ..."` / `"scratch that"`), personal dictionary, voice snippets, per-app tone presets, and cursor-aware spacing/capitalization.
-   - **Smart mode (opt-in):** Native C++17 JNI bridge (`libsotto_llama.so`) running `llama.cpp` (ARMv8.2+ NEON/dotprod) with strict timeout fallback and automatic 60-second idle unload.
-   - **Password field guard:** Automatically disables Smart LLM cleanup and filler rewriting when `EditorInfo.inputType` is a password field.
+- **Zero network permission.** `INTERNET` and `ACCESS_NETWORK_STATE` are explicitly stripped from the merged Android manifest. Sotto cannot open a socket even in principle.
+- **No Accessibility service or screen overlay.** Integrates cleanly with HeliBoard, FlorisBoard, and AOSP keyboards through standard `InputMethodService` and `InputConnection` APIs.
+- **Works out of the box.** Bundles **Silero VAD v5** and **Moonshine v2 Tiny EN (quantized)** directly in the APK.
+- **Tuned for quiet ("sotto voce") speech.** Applies bounded gain normalization (up to +18 dB capped at 0.85 peak without amplifying mic floor noise), lowered Silero VAD threshold (`0.32`), and 200 ms onset/offset padding so soft consonants are not clipped.
+- **Verified Official Model Upgrades.** Download **Moonshine v2 Base EN**, **NVIDIA Parakeet TDT 0.6B v2/v3**, or quantized **Qwen / Gemma 3 GGUFs** directly from official GitHub Releases and Hugging Face repos in your browser, then import them via Android's file picker with local **pinned SHA-256 verification** and native `libbz2` extraction (`libsotto_bz2.so`).
+- **Two-stage cleanup.**
+  - **Fast mode (default, ~0 ms):** Filler-word removal, spoken punctuation commands, self-corrections (`"actually wait make it ..."`, `"scratch that"`), personal dictionary, voice snippets, per-app tone presets, and cursor-aware spacing and capitalization.
+  - **Smart LLM mode (opt-in):** Local C++17 `llama.cpp` JNI engine (`libsotto_llama.so`, ARMv8.2+ NEON/dotprod) with `/no_think` handling for Qwen3, strict timeout fallback to Fast mode, and automatic 60-second idle unload.
+- **Password field guard.** Detects `EditorInfo.inputType` password fields and disables Smart LLM rewriting and filler stripping automatically.
+- **GrapheneOS & Pixel ready.** All native libraries (`libsotto_llama.so`, `libsotto_bz2.so`, `sherpa-onnx`) are 16 KB ELF page-size aligned (`0x4000`) and verified with `zipalign -c -P 16`.
 
-## Modules
+## Requirements
 
-- `:app`: `SottoImeService`, Compose Voice IME sheet, Setup Wizard, Model Manager, Vocabulary editors, Dictation Sandbox.
-- `:core-audio`: `AudioCaptureController` + `SileroVadProcessor`.
-- `:core-asr`: `SherpaAsrEngine` (Moonshine v2, Moonshine v1, Parakeet TDT).
-- `:core-cleanup`: `FastCleanupEngine`, `SmartCleanupEngine`, and `llama.cpp` CMake/NDK JNI bridge.
-- `:core-storage`: DataStore settings, personal dictionary/snippets, and offline SAF `.tar.bz2`/`.gguf` importer with SHA-256 hashing and path-traversal protection.
-- `:sherpa-onnx`: Local wrapper for `libs/sherpa-onnx-2.0.3.aar`.
+- Android 10 (API 29) or later (`arm64-v8a`; `x86_64` supported for emulators). Tested on Pixel 8 Pro running GrapheneOS.
+- To build from source: JDK 17, Android SDK 35, Android NDK `27.1.12297006`, CMake `3.22.1`, `curl`, `tar`, and `git`.
 
-## Building from source
+## Build from source
+
+Fetch the pinned upstream dependencies (`sherpa-onnx` AAR, `llama.cpp`, bundled Moonshine v2 Tiny EN, and Silero VAD v5):
 
 ```bash
+git clone https://github.com/chauveaul/Sotto.git
+cd Sotto
 ./scripts/fetch-deps.sh
+```
+
+Run unit tests and build the APK:
+
+```bash
 ./gradlew testDebugUnitTest assembleDebug
 ```
 
-Install on your GrapheneOS device over USB:
+Install over USB:
 
 ```bash
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Verify zero network permissions on the built APK:
+Audit permissions and 16 KB page alignment on the built APK:
 
 ```bash
 aapt2 dump permissions app/build/outputs/apk/debug/app-debug.apk
+zipalign -c -P 16 4 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Importing Parakeet TDT or a Local GGUF LLM (Offline)
+## Getting started
 
-1. Download a `sherpa-onnx` archive (e.g. `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2`) or a quantized `.gguf` model in your browser on your phone (or push via `adb push`).
-2. Open **Sotto -> Models -> Import .tar.bz2 (ASR) or .gguf (LLM)**.
-3. Select the file in Android's file picker; Sotto verifies the format, unpacks into app-private storage, and activates it.
+1. Open **Sotto** on your phone.
+2. In the **Setup** tab, grant **Microphone** permission.
+3. Tap **Open** to enable **Sotto Voice** in Android **System -> Keyboard -> On-screen keyboard**.
+4. Test dictation in the built-in **Dictation Sandbox**, or switch to **Sotto Voice** from any app's keyboard switcher (or your keyboard's mic/globe key).
+5. Tap the mic button for **hands-free dictation** (auto-stops after silence) or **press and hold** for push-to-talk.
+
+## Models & verified upgrades
+
+Sotto does not self-host model weights and holds no network permission. In the **Models** tab, tapping **Download** opens the official upstream HTTPS file in your browser (`Intent.ACTION_VIEW`). Once saved, tapping **Import & Use** opens Android's Storage Access Framework picker, extracts/copies the file with live progress, verifies its pinned **SHA-256** digest locally, and activates it. Mismatched or corrupted files are rejected.
+
+### Stage 1: Speech recognition (ASR)
+
+| Model | Size | Languages | Source | Notes |
+| --- | --- | --- | --- | --- |
+| **Moonshine v2 Tiny EN** | 42 MB | English | Bundled in APK | Fastest, ready immediately |
+| **Moonshine v2 Base EN** | 106 MB | English | `k2-fsa/sherpa-onnx` (GitHub Releases) | 2.5x larger than Tiny, strong on quiet speech |
+| **NVIDIA Parakeet TDT 0.6B v2** | 460 MB | English | `k2-fsa/sherpa-onnx` (GitHub Releases) | Top English accuracy, native punctuation |
+| **NVIDIA Parakeet TDT 0.6B v3** | 464 MB | 25 European languages | `k2-fsa/sherpa-onnx` (GitHub Releases) | English, French, German, Spanish, Italian, and 20 more |
+
+### Stage 2: Smart cleanup LLMs (optional)
+
+| Model | Size | Source | Notes |
+| --- | --- | --- | --- |
+| **Qwen2.5 0.5B Instruct (Q4_K_M)** | 468 MB | `Qwen` official (Hugging Face) | Fastest local rewrite model |
+| **Qwen3 0.6B (Q8_0)** | 610 MB | `Qwen` official (Hugging Face) | High precision, runs with `/no_think` |
+| **Gemma 3 1B Instruct (Q4_K_M)** | 769 MB | `ggml-org` official (Hugging Face) | Best punctuation and tone polish |
+
+You can also sideload any compatible `sherpa-onnx` `.tar.bz2`/`.tar.gz` archive or `.gguf` model via **Import custom .tar.bz2 or .gguf file**.
+
+## Pipeline & architecture
+
+1. **Audio capture & VAD (`:core-audio`):** Records 16 kHz mono PCM16 via `AudioSource.VOICE_RECOGNITION`, streams frames through bundled **Silero VAD v5** for silence trimming and auto-endpointing, pads speech edges by 200 ms, and applies capped quiet-speech gain normalization.
+2. **On-device ASR (`:core-asr`):** Runs `sherpa-onnx` (`OfflineRecognizer`) on CPU with Moonshine v2, Moonshine v1, or NVIDIA NeMo Parakeet TDT (`nemo_transducer`).
+3. **Cleanup (`:core-cleanup`):** Always runs deterministic `FastCleanupEngine` (dictionary, snippets, fillers, punctuation, cursor spacing). When **Smart LLM** is enabled and the target field is not a password field, `SmartCleanupEngine` invokes `libsotto_llama.so` (`llama.cpp`) with per-app tone hints and a 4.5-second timeout fallback.
+4. **IME commit (`:app`):** `SottoImeService` commits text directly via `InputConnection.commitText`, tracks the last utterance for one-tap **Undo**, and optionally returns to your previous keyboard.
+
+## Privacy
+
+**Sotto itself collects no data and cannot access the internet.** There is no telemetry, no analytics, no crash reporting, and no backend server.
+
+### Who collects what
+
+| Party | What they see / collect | When |
+| --- | --- | --- |
+| **Sotto (this app)** | **Nothing.** No `INTERNET` permission, no telemetry, no cloud calls. | Never |
+| **Your browser (Vanadium / Firefox)** | Standard HTTPS download request to GitHub Releases (`k2-fsa/sherpa-onnx`) or Hugging Face (`Qwen`, `ggml-org`). | Only if you tap **Download** on an optional model upgrade |
+| **Target app you dictate into** | Only the final cleaned text committed to the active text field via `InputConnection`. | When you finish dictating |
+
+### What stays local and what is never stored
+
+- **Audio is never written to disk.** PCM frames live only in RAM during recording and are discarded as soon as transcription completes or is cancelled.
+- **No dictation history is logged.** Sotto does not persist past transcripts.
+- **Local app-private files only.** Settings, personal dictionary, voice snippets, per-app tone rules, and imported model weights live inside Sotto's private storage with `android:allowBackup="false"`.
+
+## Contributing
+
+Bug reports and pull requests are welcome.
+
+```bash
+./gradlew testDebugUnitTest assembleDebug
+```
+
+Where things live:
+
+| Path | Contents |
+| --- | --- |
+| `app/` | `SottoImeService`, Compose Voice IME sheet, Setup Wizard, Models tab, Vocabulary, Settings |
+| `core-audio/` | `AudioCaptureController` (16 kHz PCM + quiet-speech normalization) and `SileroVadProcessor` |
+| `core-asr/` | `SherpaAsrEngine` (Moonshine v2, Moonshine v1, Parakeet TDT 0.6B v2/v3) |
+| `core-cleanup/` | `FastCleanupEngine`, `SmartCleanupEngine`, and native `llama.cpp` JNI bridge (`libsotto_llama.so`) |
+| `core-storage/` | DataStore settings, `OfficialModelCatalog` (pinned SHA-256s), `SafModelImporter`, native `libbz2` JNI (`libsotto_bz2.so`) |
+| `sherpa-onnx/` | Local AAR wrapper for `sherpa-onnx` |
+| `scripts/` | `fetch-deps.sh` for reproducible third-party dependency setup |
 
 ## License
 
-GNU General Public License v3.0. See [LICENSE](./LICENSE).
+[GNU General Public License v3.0](./LICENSE)

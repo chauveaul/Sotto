@@ -98,7 +98,7 @@ class SmartCleanupEngine(
                 loadedModelPath = model.filePath
             }
 
-            val systemPrompt = buildSystemPrompt(tone, dictionaryTerms)
+            val systemPrompt = buildSystemPrompt(tone, dictionaryTerms, isQwen3 = model.filePath.contains("qwen3", ignoreCase = true) || model.displayName.contains("qwen3", ignoreCase = true))
             val maxTokens = (text.length / 2 + 48).coerceIn(64, 256)
             val raw = LlamaNativeBridge.nativeRewrite(
                 systemPrompt = systemPrompt,
@@ -111,7 +111,11 @@ class SmartCleanupEngine(
         }
     }
 
-    private fun buildSystemPrompt(tone: StyleTone, dictionaryTerms: List<String>): String {
+    private fun buildSystemPrompt(
+        tone: StyleTone,
+        dictionaryTerms: List<String>,
+        isQwen3: Boolean = false,
+    ): String {
         val toneHint = when (tone) {
             StyleTone.CASUAL -> "Keep a relaxed, conversational messaging style."
             StyleTone.FORMAL -> "Use crisp, professional punctuation and complete sentences."
@@ -122,9 +126,10 @@ class SmartCleanupEngine(
         } else {
             ""
         }
+        val noThinkSuffix = if (isQwen3) " /no_think" else ""
         return "You are a dictation cleanup filter. Clean up the user's speech transcript: remove filler words, " +
             "resolve self-corrections (keep only the final intended phrasing), fix punctuation and formatting. " +
-            "$toneHint$vocabHint Output ONLY the cleaned text with no quotes, commentary, or replies."
+            "$toneHint$vocabHint Output ONLY the cleaned text with no quotes, commentary, or replies.$noThinkSuffix"
     }
 
     private fun sanitizeLlmOutput(raw: String): String {

@@ -31,6 +31,8 @@ data class InstalledAsrModel(
     val path: String,
     val sizeBytes: Long,
     val sha256: String = "",
+    val catalogId: String? = null,
+    val verifiedSha256: Boolean = false,
 )
 
 @Serializable
@@ -40,6 +42,8 @@ data class InstalledLlmModel(
     val filePath: String,
     val sizeBytes: Long,
     val sha256: String = "",
+    val catalogId: String? = null,
+    val verifiedSha256: Boolean = false,
 )
 
 @Serializable

@@ -33,6 +33,7 @@ class SafModelImporter(context: Context) {
 
     suspend fun importFromUri(
         uri: Uri,
+        expectedSpec: OfficialModelSpec? = null,
         onProgress: (String) -> Unit = {},
     ): ImportResult = withContext(Dispatchers.IO) {
         val fileName = resolveDisplayName(uri) ?: return@withContext ImportResult.Error(
@@ -41,10 +42,24 @@ class SafModelImporter(context: Context) {
         val lower = fileName.lowercase()
 
         when {
-            lower.endsWith(".gguf") -> importGguf(uri, fileName, onProgress)
+            lower.endsWith(".gguf") -> {
+                if (expectedSpec != null && expectedSpec.stage != ModelStage.LLM) {
+                    return@withContext ImportResult.Error(
+                        "Expected ${expectedSpec.fileName} (speech archive), not a .gguf file.",
+                    )
+                }
+                importGguf(uri, fileName, expectedSpec, onProgress)
+            }
             lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") ||
                 lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ||
-                lower.endsWith(".tar") -> importAsrArchive(uri, fileName, onProgress)
+                lower.endsWith(".tar") -> {
+                if (expectedSpec != null && expectedSpec.stage != ModelStage.ASR) {
+                    return@withContext ImportResult.Error(
+                        "Expected ${expectedSpec.fileName} (.gguf model), not a .tar archive.",
+                    )
+                }
+                importAsrArchive(uri, fileName, expectedSpec, onProgress)
+            }
             else -> ImportResult.Error(
                 "Unsupported file \"$fileName\". Select a sherpa-onnx .tar.bz2/.tar.gz archive or a .gguf LLM file.",
             )
@@ -54,14 +69,15 @@ class SafModelImporter(context: Context) {
     private fun importGguf(
         uri: Uri,
         fileName: String,
+        expectedSpec: OfficialModelSpec?,
         onProgress: (String) -> Unit,
     ): ImportResult {
         llmRoot.mkdirs()
-        val id = sanitizeId(fileName.removeSuffix(".gguf"))
+        val id = sanitizeId(expectedSpec?.id ?: fileName.removeSuffix(".gguf"))
         val destFile = File(llmRoot, "$id.gguf")
         val tmpFile = File(llmRoot, "$id.gguf.part")
 
-        onProgress("Importing $fileName...")
+        onProgress("Importing & hashing $fileName...")
         val digest = MessageDigest.getInstance("SHA-256")
         var totalBytes = 0L
 
@@ -92,21 +108,33 @@ class SafModelImporter(context: Context) {
                 }
             }
 
+            val sha = digest.digest().toHex()
+            if (expectedSpec != null && !sha.equals(expectedSpec.sha256, ignoreCase = true)) {
+                tmpFile.delete()
+                return ImportResult.Error(
+                    "SHA-256 verification failed for ${expectedSpec.displayName}. " +
+                        "Please select ${expectedSpec.fileName} downloaded from the official link.",
+                )
+            }
+
             if (destFile.exists()) destFile.delete()
             if (!tmpFile.renameTo(destFile)) {
                 tmpFile.copyTo(destFile, overwrite = true)
                 tmpFile.delete()
             }
 
-            val sha = digest.digest().toHex()
-            val displayName = fileName.removeSuffix(".gguf").replace('_', ' ').replace('-', ' ')
+            val verifiedSpec = expectedSpec ?: OfficialModelCatalog.findBySha256(sha)
+            val displayName = verifiedSpec?.displayName
+                ?: fileName.removeSuffix(".gguf").replace('_', ' ').replace('-', ' ')
             return ImportResult.LlmImported(
                 InstalledLlmModel(
-                    id = "llm-$id",
+                    id = verifiedSpec?.id ?: "llm-$id",
                     displayName = displayName,
                     filePath = destFile.absolutePath,
                     sizeBytes = totalBytes,
                     sha256 = sha,
+                    catalogId = verifiedSpec?.id,
+                    verifiedSha256 = verifiedSpec != null,
                 ),
             )
         } catch (t: Throwable) {
@@ -118,11 +146,12 @@ class SafModelImporter(context: Context) {
     private fun importAsrArchive(
         uri: Uri,
         fileName: String,
+        expectedSpec: OfficialModelSpec?,
         onProgress: (String) -> Unit,
     ): ImportResult {
         asrRoot.mkdirs()
         val baseId = sanitizeId(
-            fileName
+            expectedSpec?.id ?: fileName
                 .removeSuffix(".tar.bz2")
                 .removeSuffix(".tbz2")
                 .removeSuffix(".tar.gz")
@@ -132,7 +161,7 @@ class SafModelImporter(context: Context) {
         val stagingDir = File(asrRoot, ".staging-$baseId-${System.currentTimeMillis()}")
         val finalDir = File(asrRoot, baseId)
 
-        onProgress("Extracting $fileName...")
+        onProgress("Extracting & verifying $fileName...")
         val digest = MessageDigest.getInstance("SHA-256")
         var extractedBytes = 0L
 
@@ -151,29 +180,41 @@ class SafModelImporter(context: Context) {
                     else -> dis
                 }
 
-                TarArchiveInputStream(decompressed).use { tar ->
-                    val canonicalRoot = stagingDir.canonicalPath + File.separator
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val entry = tar.nextEntry ?: break
-                        if (entry.isDirectory) continue
-                        val outFile = File(stagingDir, entry.name)
-                        if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
-                            throw SecurityException("Blocked path traversal entry: ${entry.name}")
-                        }
-                        // Skip test wavs to save storage
-                        if (entry.name.contains("test_wavs/")) continue
-                        outFile.parentFile?.mkdirs()
-                        FileOutputStream(outFile).use { fos ->
-                            while (true) {
-                                val n = tar.read(buf)
-                                if (n <= 0) break
-                                fos.write(buf, 0, n)
-                                extractedBytes += n
-                            }
+                val buf = ByteArray(64 * 1024)
+                val tar = TarArchiveInputStream(decompressed)
+                val canonicalRoot = stagingDir.canonicalPath + File.separator
+                while (true) {
+                    val entry = tar.nextEntry ?: break
+                    if (entry.isDirectory) continue
+                    val outFile = File(stagingDir, entry.name)
+                    if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
+                        throw SecurityException("Blocked path traversal entry: ${entry.name}")
+                    }
+                    // Skip test wavs to save storage
+                    if (entry.name.contains("test_wavs/")) continue
+                    outFile.parentFile?.mkdirs()
+                    FileOutputStream(outFile).use { fos ->
+                        while (true) {
+                            val n = tar.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                            extractedBytes += n
                         }
                     }
                 }
+                // Drain remaining compressed trailer bytes so SHA-256 matches the exact archive file
+                while (dis.read(buf) > 0) {
+                    // draining to EOF for exact archive digest
+                }
+            }
+
+            val sha = digest.digest().toHex()
+            if (expectedSpec != null && !sha.equals(expectedSpec.sha256, ignoreCase = true)) {
+                stagingDir.deleteRecursively()
+                return ImportResult.Error(
+                    "SHA-256 verification failed for ${expectedSpec.displayName}. " +
+                        "Please select ${expectedSpec.fileName} downloaded from the official link.",
+                )
             }
 
             // Unwrap single top-level directory common in sherpa-onnx tarballs
@@ -198,17 +239,19 @@ class SafModelImporter(context: Context) {
             }
             stagingDir.deleteRecursively()
 
-            val sha = digest.digest().toHex()
-            val label = buildDisplayName(baseId, detectedKind)
+            val verifiedSpec = expectedSpec ?: OfficialModelCatalog.findBySha256(sha)
+            val label = verifiedSpec?.displayName ?: buildDisplayName(baseId, detectedKind)
             return ImportResult.AsrImported(
                 InstalledAsrModel(
-                    id = "asr-$baseId",
+                    id = verifiedSpec?.id ?: "asr-$baseId",
                     displayName = label,
                     kind = detectedKind,
                     isBundled = false,
                     path = finalDir.absolutePath,
                     sizeBytes = extractedBytes,
                     sha256 = sha,
+                    catalogId = verifiedSpec?.id,
+                    verifiedSha256 = verifiedSpec != null,
                 ),
             )
         } catch (t: Throwable) {

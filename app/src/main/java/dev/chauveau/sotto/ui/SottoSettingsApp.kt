@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Memory
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -72,6 +74,8 @@ import dev.chauveau.sotto.cleanup.LlamaNativeBridge
 import dev.chauveau.sotto.storage.AppStyleRule
 import dev.chauveau.sotto.storage.CleanupMode
 import dev.chauveau.sotto.storage.DictionaryEntry
+import dev.chauveau.sotto.storage.OfficialModelCatalog
+import dev.chauveau.sotto.storage.OfficialModelSpec
 import dev.chauveau.sotto.storage.SottoPreferencesStore
 import dev.chauveau.sotto.storage.SottoSettings
 import dev.chauveau.sotto.storage.StyleTone
@@ -91,7 +95,8 @@ fun SottoSettingsApp(
     onRequestMic: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
-    onPickModelFile: () -> Unit,
+    onDownloadOfficialModel: (OfficialModelSpec) -> Unit,
+    onPickModelFile: (OfficialModelSpec?) -> Unit,
     onDismissImportStatus: () -> Unit,
     preferences: SottoPreferencesStore,
 ) {
@@ -166,11 +171,17 @@ fun SottoSettingsApp(
                     settings = settings,
                     isImporting = isImporting,
                     importStatus = importStatus,
+                    onDownloadOfficialModel = onDownloadOfficialModel,
                     onPickModelFile = onPickModelFile,
                     onDismissImportStatus = onDismissImportStatus,
                     onSelectAsr = { id -> scope.launch { preferences.setActiveAsrModel(id) } },
                     onDeleteAsr = { id -> scope.launch { preferences.removeAsrModel(id) } },
-                    onSelectLlm = { id -> scope.launch { preferences.setActiveLlmModel(id) } },
+                    onSelectLlm = { id ->
+                        scope.launch {
+                            preferences.setActiveLlmModel(id)
+                            if (id != null) preferences.setCleanupMode(CleanupMode.SMART)
+                        }
+                    },
                     onDeleteLlm = { id -> scope.launch { preferences.removeLlmModel(id) } },
                     onSelectCleanupMode = { mode -> scope.launch { preferences.setCleanupMode(mode) } },
                 )
@@ -304,7 +315,8 @@ private fun ModelsTab(
     settings: SottoSettings,
     isImporting: Boolean,
     importStatus: String?,
-    onPickModelFile: () -> Unit,
+    onDownloadOfficialModel: (OfficialModelSpec) -> Unit,
+    onPickModelFile: (OfficialModelSpec?) -> Unit,
     onDismissImportStatus: () -> Unit,
     onSelectAsr: (String) -> Unit,
     onDeleteAsr: (String) -> Unit,
@@ -313,63 +325,135 @@ private fun ModelsTab(
     onSelectCleanupMode: (CleanupMode) -> Unit,
 ) {
     val llamaReady = remember { LlamaNativeBridge.isAvailable() }
+    val activeAsrId = settings.activeAsrModel().id
+    val catalogAsrIds = remember { OfficialModelCatalog.asrUpgrades.map { it.id }.toSet() }
+    val catalogLlmIds = remember { OfficialModelCatalog.llmUpgrades.map { it.id }.toSet() }
+    val customAsrModels = settings.installedAsrModels.filter {
+        !it.isBundled && it.catalogId !in catalogAsrIds && it.id !in catalogAsrIds
+    }
+    val customLlmModels = settings.installedLlmModels.filter {
+        it.catalogId !in catalogLlmIds && it.id !in catalogLlmIds
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
             SottoCard {
-                Text("Import Offline Model", color = SottoColors.Foreground, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Sotto has no network access. Download a sherpa-onnx Parakeet TDT .tar.bz2 archive or a quantized .gguf LLM in your browser, then import it from device storage.",
-                    color = SottoColors.Muted,
-                    fontSize = 12.sp,
-                )
-                Spacer(Modifier.height(12.dp))
-                Button(
-                    onClick = onPickModelFile,
-                    enabled = !isImporting,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SottoColors.Foreground,
-                        contentColor = Color(0xFF111111),
-                    ),
-                ) {
-                    if (isImporting) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color(0xFF111111))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Importing...")
-                    } else {
-                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Import .tar.bz2 (ASR) or .gguf (LLM)")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = SottoColors.Success)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            "Verified Official Model Upgrades",
+                            color = SottoColors.Foreground,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                        )
+                        Text(
+                            "Sotto keeps zero network permission. Download opens the official GitHub / Hugging Face release in your browser; Import verifies its pinned SHA-256 checksum locally.",
+                            color = SottoColors.Muted,
+                            fontSize = 12.sp,
+                        )
                     }
                 }
-                if (importStatus != null) {
-                    Spacer(Modifier.height(8.dp))
+                if (isImporting || importStatus != null) {
+                    Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(SottoColors.SurfaceElevated)
-                            .clickable(onClick = onDismissImportStatus)
+                            .clickable(enabled = !isImporting, onClick = onDismissImportStatus)
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(importStatus, color = SottoColors.Foreground, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        if (isImporting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = SottoColors.Accent,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                        }
+                        Text(
+                            importStatus ?: "Importing...",
+                            color = SottoColors.Foreground,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
             }
         }
 
         item {
-            Text("STAGE 1 · SPEECH RECOGNITION (ASR)", color = SottoColors.Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "STAGE 1 · SPEECH RECOGNITION (ASR)",
+                color = SottoColors.Muted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
 
-        items(settings.installedAsrModels, key = { it.id }) { model ->
-            val selected = model.id == settings.activeAsrModel().id
+        // Bundled default model
+        item {
+            val bundled = settings.installedAsrModels.firstOrNull { it.isBundled }
+                ?: SottoSettings.BUNDLED_MOONSHINE_MODEL
+            val selected = bundled.id == activeAsrId
+            SottoCard(
+                modifier = Modifier.clickable { onSelectAsr(bundled.id) },
+                highlighted = selected,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        if (selected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                        contentDescription = null,
+                        tint = if (selected) SottoColors.Accent else SottoColors.Muted,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(bundled.displayName, color = SottoColors.Foreground, fontWeight = FontWeight.Medium)
+                        Text(
+                            "Built-in · Fastest · ${formatSize(bundled.sizeBytes)}",
+                            color = SottoColors.Muted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    if (selected) {
+                        StatusBadge("Active", SottoColors.Accent, SottoColors.AccentSoft)
+                    } else {
+                        OutlinedButton(onClick = { onSelectAsr(bundled.id) }) {
+                            Text("Use", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Official optional ASR upgrades
+        items(OfficialModelCatalog.asrUpgrades, key = { it.id }) { spec ->
+            val installed = settings.installedAsrModels.firstOrNull {
+                it.catalogId == spec.id || it.id == spec.id || it.sha256.equals(spec.sha256, ignoreCase = true)
+            }
+            val selected = installed != null && installed.id == activeAsrId
+            OfficialModelCard(
+                spec = spec,
+                isInstalled = installed != null,
+                isSelected = selected,
+                isImporting = isImporting,
+                verifiedSha256 = installed?.verifiedSha256 == true,
+                onDownload = { onDownloadOfficialModel(spec) },
+                onImport = { onPickModelFile(spec) },
+                onUse = { installed?.let { onSelectAsr(it.id) } },
+                onDelete = { installed?.let { onDeleteAsr(it.id) } },
+            )
+        }
+
+        // Custom sideloaded ASR models (if any)
+        items(customAsrModels, key = { it.id }) { model ->
+            val selected = model.id == activeAsrId
             SottoCard(
                 modifier = Modifier.clickable { onSelectAsr(model.id) },
                 highlighted = selected,
@@ -384,15 +468,13 @@ private fun ModelsTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(model.displayName, color = SottoColors.Foreground, fontWeight = FontWeight.Medium)
                         Text(
-                            "${model.kind.name.replace('_', ' ')} · ${formatSize(model.sizeBytes)}",
+                            "Custom · ${model.kind.name.replace('_', ' ')} · ${formatSize(model.sizeBytes)}",
                             color = SottoColors.Muted,
                             fontSize = 12.sp,
                         )
                     }
-                    if (!model.isBundled) {
-                        IconButton(onClick = { onDeleteAsr(model.id) }) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete model", tint = SottoColors.Muted)
-                        }
+                    IconButton(onClick = { onDeleteAsr(model.id) }) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete model", tint = SottoColors.Muted)
                     }
                 }
             }
@@ -400,7 +482,12 @@ private fun ModelsTab(
 
         item {
             Spacer(Modifier.height(4.dp))
-            Text("STAGE 2 · SMART CLEANUP ENGINE", color = SottoColors.Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "STAGE 2 · SMART CLEANUP ENGINE (OPTIONAL)",
+                color = SottoColors.Muted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
 
         item {
@@ -419,7 +506,7 @@ private fun ModelsTab(
                     )
                     ModeSelectCard(
                         title = "Smart LLM",
-                        subtitle = if (settings.activeLlmModel() != null) "Local GGUF rewrite" else "Import a .gguf first",
+                        subtitle = if (settings.activeLlmModel() != null) "Local GGUF rewrite" else "Install an LLM below",
                         selected = settings.cleanupMode == CleanupMode.SMART && settings.activeLlmModel() != null,
                         enabled = settings.activeLlmModel() != null && llamaReady,
                         modifier = Modifier.weight(1f),
@@ -429,7 +516,7 @@ private fun ModelsTab(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = if (llamaReady) {
-                        "Native llama.cpp engine active (arm64 NEON/dotprod). Recommended GGUF: Qwen3-0.6B or Gemma 3 270M/1B Q4_K_M."
+                        "Native llama.cpp engine active (arm64 NEON/dotprod). Download & import any official GGUF below to enable Smart LLM cleanup."
                     } else {
                         "Native llama.cpp library unavailable on this ABI."
                     },
@@ -439,7 +526,27 @@ private fun ModelsTab(
             }
         }
 
-        items(settings.installedLlmModels, key = { it.id }) { llm ->
+        // Official optional LLM upgrades
+        items(OfficialModelCatalog.llmUpgrades, key = { it.id }) { spec ->
+            val installed = settings.installedLlmModels.firstOrNull {
+                it.catalogId == spec.id || it.id == spec.id || it.sha256.equals(spec.sha256, ignoreCase = true)
+            }
+            val selected = installed != null && installed.id == settings.activeLlmModelId
+            OfficialModelCard(
+                spec = spec,
+                isInstalled = installed != null,
+                isSelected = selected,
+                isImporting = isImporting,
+                verifiedSha256 = installed?.verifiedSha256 == true,
+                onDownload = { onDownloadOfficialModel(spec) },
+                onImport = { onPickModelFile(spec) },
+                onUse = { installed?.let { onSelectLlm(it.id) } },
+                onDelete = { installed?.let { onDeleteLlm(it.id) } },
+            )
+        }
+
+        // Custom sideloaded LLM models (if any)
+        items(customLlmModels, key = { it.id }) { llm ->
             val selected = llm.id == settings.activeLlmModelId
             SottoCard(
                 modifier = Modifier.clickable { onSelectLlm(llm.id) },
@@ -454,7 +561,7 @@ private fun ModelsTab(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(llm.displayName, color = SottoColors.Foreground, fontWeight = FontWeight.Medium)
-                        Text("GGUF · ${formatSize(llm.sizeBytes)}", color = SottoColors.Muted, fontSize = 12.sp)
+                        Text("Custom GGUF · ${formatSize(llm.sizeBytes)}", color = SottoColors.Muted, fontSize = 12.sp)
                     }
                     IconButton(onClick = { onDeleteLlm(llm.id) }) {
                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete LLM", tint = SottoColors.Muted)
@@ -462,7 +569,154 @@ private fun ModelsTab(
                 }
             }
         }
+
+        item {
+            OutlinedButton(
+                onClick = { onPickModelFile(null) },
+                enabled = !isImporting,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Import custom .tar.bz2 or .gguf file")
+            }
+        }
     }
+}
+
+@Composable
+private fun OfficialModelCard(
+    spec: OfficialModelSpec,
+    isInstalled: Boolean,
+    isSelected: Boolean,
+    isImporting: Boolean,
+    verifiedSha256: Boolean,
+    onDownload: () -> Unit,
+    onImport: () -> Unit,
+    onUse: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    SottoCard(highlighted = isSelected) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        spec.displayName,
+                        color = SottoColors.Foreground,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                    )
+                    StatusBadge(spec.badge, SottoColors.Accent, SottoColors.AccentSoft)
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    "${spec.sizeLabel} · ${spec.publisher}",
+                    color = SottoColors.Muted,
+                    fontSize = 11.sp,
+                )
+            }
+            if (isInstalled) {
+                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = "Delete model",
+                        tint = SottoColors.Muted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Text(spec.summary, color = SottoColors.Muted, fontSize = 12.sp)
+        Spacer(Modifier.height(10.dp))
+
+        if (isInstalled) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Rounded.VerifiedUser,
+                        contentDescription = null,
+                        tint = SottoColors.Success,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        if (verifiedSha256) "SHA-256 verified" else "Installed",
+                        color = SottoColors.Success,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                if (isSelected) {
+                    StatusBadge("Active", SottoColors.Accent, SottoColors.AccentSoft)
+                } else {
+                    Button(
+                        onClick = onUse,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SottoColors.Accent,
+                            contentColor = Color(0xFF111111),
+                        ),
+                    ) {
+                        Text("Use", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onDownload,
+                    enabled = !isImporting,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SottoColors.Foreground,
+                        contentColor = Color(0xFF111111),
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Download", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = onImport,
+                    enabled = !isImporting,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Import & Use", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusBadge(label: String, textColor: Color, bgColor: Color) {
+    Text(
+        text = label,
+        color = textColor,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(bgColor)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    )
 }
 
 @Composable

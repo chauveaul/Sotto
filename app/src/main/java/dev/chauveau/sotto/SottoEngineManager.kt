@@ -20,6 +20,7 @@ data class DictationOutcome(
     val asrMs: Long,
     val cleanupMs: Long,
     val usedSmartLlm: Boolean,
+    val wasSelectionRewrite: Boolean = false,
 )
 
 /**
@@ -44,6 +45,8 @@ class SottoEngineManager(
 
     val amplitude: StateFlow<Float> get() = audioCapture.amplitude
     val isRecording: StateFlow<Boolean> get() = audioCapture.isRecording
+    val micSilentWarning: StateFlow<Boolean> get() = audioCapture.micSilentWarning
+    val activeInputLabel: StateFlow<String?> get() = audioCapture.activeInputLabel
 
     suspend fun warmupAsr() {
         val settings = preferences.currentSettings()
@@ -68,12 +71,14 @@ class SottoEngineManager(
             vad = vadProcessor,
             autoStopOnSilence = handsFree && settings.handsFreeAutoStop,
             silenceTimeoutMs = settings.vadSilenceMs,
+            preferBluetoothMic = settings.preferBluetoothMic,
             onAutoStop = onAutoStop,
         )
     }
 
     suspend fun stopAndTranscribe(
         context: DictationContext,
+        selectedText: String? = null,
         onStageChange: (String) -> Unit = {},
     ): DictationOutcome {
         val recorded = audioCapture.stopAndCollect()
@@ -95,6 +100,28 @@ class SottoEngineManager(
         if (asr.text.isBlank()) {
             scheduleIdleUnloads()
             return DictationOutcome("", "", asr.inferenceMs, 0L, false)
+        }
+
+        // Select-to-rewrite mode when text is highlighted and a Smart LLM is installed
+        if (!selectedText.isNullOrBlank() && !context.isPasswordField && settings.activeLlmModel() != null) {
+            onStageChange("Rewriting selection...")
+            val rewritten = cleanupEngine.rewriteSelection(
+                selectedText = selectedText,
+                instruction = asr.text,
+                settings = settings,
+                context = context,
+            )
+            if (rewritten != null) {
+                scheduleIdleUnloads()
+                return DictationOutcome(
+                    text = rewritten.text,
+                    rawTranscript = asr.text,
+                    asrMs = asr.inferenceMs,
+                    cleanupMs = rewritten.cleanupMs,
+                    usedSmartLlm = true,
+                    wasSelectionRewrite = true,
+                )
+            }
         }
 
         onStageChange("Cleaning up...")

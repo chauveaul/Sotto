@@ -1,7 +1,12 @@
 package dev.chauveau.sotto.ime
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,8 +56,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,6 +97,10 @@ data class ImeUiState(
     val hasSmartModel: Boolean = false,
     val isPasswordField: Boolean = false,
     val imeAction: ImeActionKind = ImeActionKind.ENTER,
+    val hasSelection: Boolean = false,
+    val micSilentWarning: Boolean = false,
+    val activeInputLabel: String? = null,
+    val elapsedSec: Int = 0,
     val canUndo: Boolean = false,
     val lastTimingBadge: String? = null,
 )
@@ -156,16 +167,36 @@ fun VoiceImeSheet(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = state.statusLine,
-                    color = SottoColors.Foreground,
+                    text = if (state.micSilentWarning && isListening) {
+                        "Mic silent · check OS mic toggle"
+                    } else {
+                        state.statusLine
+                    },
+                    color = if (state.micSilentWarning && isListening) SottoColors.Danger else SottoColors.Foreground,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (isListening) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = formatTimer(state.elapsedSec),
+                        color = SottoColors.Accent,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (isListening && !state.activeInputLabel.isNullOrBlank()) {
+                    StatusChip(text = state.activeInputLabel, accent = true)
+                }
+                if (state.hasSelection && state.hasSmartModel && !state.isPasswordField) {
+                    StatusChip(text = "Rewrite", accent = true)
+                }
                 if (state.isPasswordField) {
                     StatusChip(text = "Private", accent = false)
                 } else {
@@ -265,7 +296,7 @@ fun VoiceImeSheet(
                 )
             }
 
-            // Primary Mic button: supports both tap-to-toggle and press-and-hold
+            // Primary Mic button with animated pulsing halo while listening
             val micBg by animateColorAsState(
                 targetValue = when {
                     isListening -> SottoColors.Accent
@@ -274,52 +305,82 @@ fun VoiceImeSheet(
                 },
                 label = "micBg",
             )
+            val pulseTransition = rememberInfiniteTransition(label = "micPulse")
+            val basePulse by pulseTransition.animateFloat(
+                initialValue = 1.0f,
+                targetValue = 1.18f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 950),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "pulseScale",
+            )
+            val reactiveHalo by animateFloatAsState(
+                targetValue = if (isListening) (basePulse + amplitude * 0.22f) else 1.0f,
+                animationSpec = tween(durationMillis = 90),
+                label = "reactiveHalo",
+            )
+
             Box(
-                modifier = Modifier
-                    .size(72.dp)
-                    .clip(CircleShape)
-                    .background(micBg)
-                    .border(
-                        width = if (isListening) 3.dp else 1.dp,
-                        color = if (isListening) SottoColors.AccentSoft else SottoColors.Border,
-                        shape = CircleShape,
-                    )
-                    .pointerInput(state.phase) {
-                        detectTapGestures(
-                            onTap = { if (!isProcessing) onTapMic() },
-                            onLongPress = {
-                                if (state.phase == ImePhase.IDLE) {
-                                    onHoldStart()
-                                }
-                            },
-                            onPress = {
-                                tryAwaitRelease()
-                                if (state.phase == ImePhase.LISTENING_HOLD) {
-                                    onHoldRelease()
-                                }
-                            },
-                        )
-                    },
+                modifier = Modifier.size(86.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                when {
-                    isProcessing -> CircularProgressIndicator(
-                        color = SottoColors.Accent,
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(28.dp),
+                if (isListening) {
+                    Box(
+                        modifier = Modifier
+                            .size(72.dp)
+                            .scale(reactiveHalo)
+                            .clip(CircleShape)
+                            .background(SottoColors.AccentSoft),
                     )
-                    isListening -> Icon(
-                        Icons.Rounded.Stop,
-                        contentDescription = "Stop dictation",
-                        tint = Color(0xFF111111),
-                        modifier = Modifier.size(32.dp),
-                    )
-                    else -> Icon(
-                        Icons.Rounded.Mic,
-                        contentDescription = "Start dictation",
-                        tint = Color(0xFF111111),
-                        modifier = Modifier.size(32.dp),
-                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(micBg)
+                        .border(
+                            width = if (isListening) 3.dp else 1.dp,
+                            color = if (isListening) SottoColors.AccentSoft else SottoColors.Border,
+                            shape = CircleShape,
+                        )
+                        .pointerInput(state.phase) {
+                            detectTapGestures(
+                                onTap = { if (!isProcessing) onTapMic() },
+                                onLongPress = {
+                                    if (state.phase == ImePhase.IDLE) {
+                                        onHoldStart()
+                                    }
+                                },
+                                onPress = {
+                                    tryAwaitRelease()
+                                    if (state.phase == ImePhase.LISTENING_HOLD) {
+                                        onHoldRelease()
+                                    }
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        isProcessing -> CircularProgressIndicator(
+                            color = SottoColors.Accent,
+                            strokeWidth = 3.dp,
+                            modifier = Modifier.size(28.dp),
+                        )
+                        isListening -> Icon(
+                            Icons.Rounded.Stop,
+                            contentDescription = "Stop dictation",
+                            tint = Color(0xFF111111),
+                            modifier = Modifier.size(32.dp),
+                        )
+                        else -> Icon(
+                            Icons.Rounded.Mic,
+                            contentDescription = "Start dictation",
+                            tint = SottoColors.OnForeground,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
                 }
             }
 
@@ -527,8 +588,14 @@ private fun StatusChip(text: String, accent: Boolean) {
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(SottoColors.Surface)
-            .border(1.dp, SottoColors.Border, RoundedCornerShape(999.dp))
+            .background(if (accent) SottoColors.AccentSoft else SottoColors.Surface)
+            .border(1.dp, if (accent) SottoColors.Accent else SottoColors.Border, RoundedCornerShape(999.dp))
             .padding(horizontal = 10.dp, vertical = 5.dp),
     )
+}
+
+private fun formatTimer(elapsedSec: Int): String {
+    val mins = elapsedSec / 60
+    val secs = elapsedSec % 60
+    return "$mins:${secs.toString().padStart(2, '0')}"
 }

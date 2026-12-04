@@ -3,11 +3,13 @@ package dev.chauveau.sotto.audio
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,9 +43,16 @@ class AudioCaptureController(context: Context) {
     private val _isRecording = MutableStateFlow(false)
     val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
 
+    private val _micSilentWarning = MutableStateFlow(false)
+    val micSilentWarning: StateFlow<Boolean> = _micSilentWarning.asStateFlow()
+
+    private val _activeInputLabel = MutableStateFlow<String?>(null)
+    val activeInputLabel: StateFlow<String?> = _activeInputLabel.asStateFlow()
+
     private var recordJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var focusRequest: AudioFocusRequest? = null
+    private var usedCommunicationDevice = false
 
     private val rawLock = Any()
     private var rawChunks = ArrayList<FloatArray>(64)
@@ -57,6 +66,7 @@ class AudioCaptureController(context: Context) {
         vad: SileroVadProcessor?,
         autoStopOnSilence: Boolean,
         silenceTimeoutMs: Int,
+        preferBluetoothMic: Boolean = true,
         onAutoStop: () -> Unit = {},
     ): Boolean {
         if (_isRecording.value) return true
@@ -92,7 +102,9 @@ class AudioCaptureController(context: Context) {
         activeVad = vad
         audioRecord = recorder
         startedAtMs = System.currentTimeMillis()
+        _micSilentWarning.value = false
 
+        configurePreferredMic(recorder, preferBluetoothMic)
         requestTransientAudioFocus()
         recorder.startRecording()
         _isRecording.value = true
@@ -100,6 +112,7 @@ class AudioCaptureController(context: Context) {
         recordJob = scope.launch(Dispatchers.IO) {
             val pcmBuf = ShortArray(FRAME_SAMPLES)
             var heardSpeech = false
+            var heardAnySignal = false
             var lastSpeechMs = System.currentTimeMillis()
             var autoStopFired = false
 
@@ -109,10 +122,21 @@ class AudioCaptureController(context: Context) {
 
                 val floats = FloatArray(read)
                 var sumSq = 0.0
+                var maxAbs = 0
                 for (i in 0 until read) {
+                    val rawSample = pcmBuf[i].toInt()
+                    val absRaw = if (rawSample < 0) -rawSample else rawSample
+                    if (absRaw > maxAbs) maxAbs = absRaw
                     val v = pcmBuf[i] / 32768.0f
                     floats[i] = v
                     sumSq += v * v
+                }
+
+                if (maxAbs > 2) {
+                    heardAnySignal = true
+                    if (_micSilentWarning.value) _micSilentWarning.value = false
+                } else if (!heardAnySignal && System.currentTimeMillis() - startedAtMs >= 1800L) {
+                    _micSilentWarning.value = true
                 }
 
                 val rms = sqrt(sumSq / read).toFloat()
@@ -153,6 +177,8 @@ class AudioCaptureController(context: Context) {
     suspend fun stopAndCollect(): RecordedAudio {
         _isRecording.value = false
         _amplitude.value = 0f
+        _micSilentWarning.value = false
+        _activeInputLabel.value = null
 
         val job = recordJob
         recordJob = null
@@ -163,6 +189,7 @@ class AudioCaptureController(context: Context) {
         }
         audioRecord = null
         job?.join()
+        clearCommunicationDeviceIfNeeded()
         abandonAudioFocus()
 
         val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
@@ -214,6 +241,8 @@ class AudioCaptureController(context: Context) {
     fun cancel() {
         _isRecording.value = false
         _amplitude.value = 0f
+        _micSilentWarning.value = false
+        _activeInputLabel.value = null
         recordJob?.cancel()
         recordJob = null
         audioRecord?.let { rec ->
@@ -221,12 +250,68 @@ class AudioCaptureController(context: Context) {
             runCatching { rec.release() }
         }
         audioRecord = null
+        clearCommunicationDeviceIfNeeded()
         abandonAudioFocus()
         synchronized(rawLock) {
             rawChunks.clear()
             rawTotalSamples = 0
         }
         activeVad?.reset()
+    }
+
+    /**
+     * Prefers connected Bluetooth (LE Audio / SCO) or wired/USB headset mics when available,
+     * using AudioManager input enumeration (requires zero Bluetooth permissions).
+     */
+    private fun configurePreferredMic(recorder: AudioRecord, preferBluetooth: Boolean) {
+        _activeInputLabel.value = null
+        if (!preferBluetooth) return
+        val am = audioManager ?: return
+
+        runCatching {
+            val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            val btTypes = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+                }
+                add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+            }
+            val wiredTypes = listOf(
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_USB_DEVICE,
+            )
+
+            val preferred = inputs.firstOrNull { it.type in btTypes }
+                ?: inputs.firstOrNull { it.type in wiredTypes }
+                ?: return
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && preferred.type in btTypes) {
+                val commMatch = am.availableCommunicationDevices.firstOrNull {
+                    it.type == preferred.type && it.id == preferred.id
+                } ?: am.availableCommunicationDevices.firstOrNull { it.type in btTypes }
+                if (commMatch != null && am.setCommunicationDevice(commMatch)) {
+                    usedCommunicationDevice = true
+                }
+            }
+
+            if (recorder.setPreferredDevice(preferred)) {
+                _activeInputLabel.value = when (preferred.type) {
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "BT Mic"
+                    AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB Mic"
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Headset"
+                    else -> "BT LE Mic"
+                }
+            }
+        }
+    }
+
+    private fun clearCommunicationDeviceIfNeeded() {
+        if (!usedCommunicationDevice) return
+        usedCommunicationDevice = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { audioManager?.clearCommunicationDevice() }
+        }
     }
 
     private fun requestTransientAudioFocus() {

@@ -16,6 +16,13 @@ enum class StyleTone {
 }
 
 @Serializable
+enum class ThemePreference {
+    SYSTEM,
+    DARK,
+    LIGHT,
+}
+
+@Serializable
 enum class AsrModelKind {
     MOONSHINE_V2,
     MOONSHINE_V1,
@@ -66,10 +73,20 @@ data class AppStyleRule(
 )
 
 @Serializable
+data class VocabularyBackup(
+    val version: Int = 1,
+    val dictionary: List<DictionaryEntry> = emptyList(),
+    val snippets: List<VoiceSnippet> = emptyList(),
+    val appStyles: List<AppStyleRule> = emptyList(),
+)
+
+@Serializable
 data class SottoSettings(
     val activeAsrModelId: String = BUNDLED_MOONSHINE_ID,
     val activeLlmModelId: String? = null,
     val cleanupMode: CleanupMode = CleanupMode.FAST,
+    val themePreference: ThemePreference = ThemePreference.DARK,
+    val preferBluetoothMic: Boolean = true,
     val autoReturnToPreviousIme: Boolean = false,
     val autoStartListening: Boolean = false,
     val hapticFeedback: Boolean = true,

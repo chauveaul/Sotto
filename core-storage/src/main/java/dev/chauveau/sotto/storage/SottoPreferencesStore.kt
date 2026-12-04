@@ -30,6 +30,8 @@ class SottoPreferencesStore(context: Context) {
         val ACTIVE_ASR_ID = stringPreferencesKey("active_asr_id")
         val ACTIVE_LLM_ID = stringPreferencesKey("active_llm_id")
         val CLEANUP_MODE = stringPreferencesKey("cleanup_mode")
+        val THEME_PREFERENCE = stringPreferencesKey("theme_preference")
+        val PREFER_BLUETOOTH_MIC = booleanPreferencesKey("prefer_bluetooth_mic")
         val AUTO_RETURN_IME = booleanPreferencesKey("auto_return_ime")
         val AUTO_START_LISTENING = booleanPreferencesKey("auto_start_listening")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
@@ -59,6 +61,10 @@ class SottoPreferencesStore(context: Context) {
             ?.let { runCatching { CleanupMode.valueOf(it) }.getOrNull() }
             ?: CleanupMode.FAST
 
+        val themePreference = prefs[Keys.THEME_PREFERENCE]
+            ?.let { runCatching { ThemePreference.valueOf(it) }.getOrNull() }
+            ?: ThemePreference.DARK
+
         val activeLlmId = prefs[Keys.ACTIVE_LLM_ID]
             ?.takeIf { id -> installedLlm.any { it.id == id } }
 
@@ -66,6 +72,8 @@ class SottoPreferencesStore(context: Context) {
             activeAsrModelId = prefs[Keys.ACTIVE_ASR_ID] ?: SottoSettings.BUNDLED_MOONSHINE_ID,
             activeLlmModelId = activeLlmId,
             cleanupMode = cleanupMode,
+            themePreference = themePreference,
+            preferBluetoothMic = prefs[Keys.PREFER_BLUETOOTH_MIC] ?: true,
             autoReturnToPreviousIme = prefs[Keys.AUTO_RETURN_IME] ?: false,
             autoStartListening = prefs[Keys.AUTO_START_LISTENING] ?: false,
             hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
@@ -98,6 +106,45 @@ class SottoPreferencesStore(context: Context) {
 
     suspend fun setCleanupMode(mode: CleanupMode) {
         dataStore.edit { it[Keys.CLEANUP_MODE] = mode.name }
+    }
+
+    suspend fun setThemePreference(theme: ThemePreference) {
+        dataStore.edit { it[Keys.THEME_PREFERENCE] = theme.name }
+    }
+
+    suspend fun setPreferBluetoothMic(enabled: Boolean) {
+        dataStore.edit { it[Keys.PREFER_BLUETOOTH_MIC] = enabled }
+    }
+
+    suspend fun exportVocabularyJson(): String {
+        val current = currentSettings()
+        return VocabularyBackupCodec.encode(
+            VocabularyBackup(
+                dictionary = current.dictionary,
+                snippets = current.snippets,
+                appStyles = current.appStyles,
+            ),
+        )
+    }
+
+    suspend fun importVocabularyJson(rawJson: String): VocabularyBackup {
+        val parsed = VocabularyBackupCodec.decode(rawJson)
+        val current = currentSettings()
+        val mergedDict = (current.dictionary + parsed.dictionary)
+            .distinctBy { it.spoken.trim().lowercase() }
+        val mergedSnippets = (current.snippets + parsed.snippets)
+            .distinctBy { it.trigger.trim().lowercase() }
+        val mergedStyles = if (parsed.appStyles.isNotEmpty()) {
+            val byPkg = current.appStyles.associateBy { it.packageName }.toMutableMap()
+            parsed.appStyles.forEach { byPkg[it.packageName] = it }
+            byPkg.values.toList()
+        } else {
+            current.appStyles
+        }
+        saveDictionary(mergedDict)
+        saveSnippets(mergedSnippets)
+        saveAppStyles(mergedStyles)
+        return parsed
     }
 
     suspend fun setAutoReturnToPreviousIme(enabled: Boolean) {

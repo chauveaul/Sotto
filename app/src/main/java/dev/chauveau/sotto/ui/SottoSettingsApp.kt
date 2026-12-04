@@ -79,6 +79,7 @@ import dev.chauveau.sotto.storage.OfficialModelSpec
 import dev.chauveau.sotto.storage.SottoPreferencesStore
 import dev.chauveau.sotto.storage.SottoSettings
 import dev.chauveau.sotto.storage.StyleTone
+import dev.chauveau.sotto.storage.ThemePreference
 import dev.chauveau.sotto.storage.VoiceSnippet
 import dev.chauveau.sotto.ui.theme.SottoColors
 import kotlinx.coroutines.launch
@@ -92,11 +93,15 @@ fun SottoSettingsApp(
     isImeEnabled: Boolean,
     isImporting: Boolean,
     importStatus: String?,
+    vocabBackupStatus: String?,
     onRequestMic: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
     onDownloadOfficialModel: (OfficialModelSpec) -> Unit,
     onPickModelFile: (OfficialModelSpec?) -> Unit,
+    onExportVocabulary: () -> Unit,
+    onImportVocabulary: () -> Unit,
+    onDismissVocabStatus: () -> Unit,
     onDismissImportStatus: () -> Unit,
     preferences: SottoPreferencesStore,
 ) {
@@ -187,11 +192,17 @@ fun SottoSettingsApp(
                 )
                 2 -> VocabularyTab(
                     settings = settings,
+                    backupStatus = vocabBackupStatus,
                     onSaveDictionary = { list -> scope.launch { preferences.saveDictionary(list) } },
                     onSaveSnippets = { list -> scope.launch { preferences.saveSnippets(list) } },
+                    onExportVocabulary = onExportVocabulary,
+                    onImportVocabulary = onImportVocabulary,
+                    onDismissBackupStatus = onDismissVocabStatus,
                 )
                 else -> PreferencesTab(
                     settings = settings,
+                    onThemeChange = { theme -> scope.launch { preferences.setThemePreference(theme) } },
+                    onPreferBluetoothMic = { v -> scope.launch { preferences.setPreferBluetoothMic(v) } },
                     onAutoReturn = { v -> scope.launch { preferences.setAutoReturnToPreviousIme(v) } },
                     onAutoStartListening = { v -> scope.launch { preferences.setAutoStartListening(v) } },
                     onHapticFeedback = { v -> scope.launch { preferences.setHapticFeedback(v) } },
@@ -686,7 +697,7 @@ private fun OfficialModelCard(
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SottoColors.Foreground,
-                        contentColor = Color(0xFF111111),
+                        contentColor = SottoColors.OnForeground,
                     ),
                 ) {
                     Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -724,8 +735,12 @@ private fun StatusBadge(label: String, textColor: Color, bgColor: Color) {
 @Composable
 private fun VocabularyTab(
     settings: SottoSettings,
+    backupStatus: String?,
     onSaveDictionary: (List<DictionaryEntry>) -> Unit,
     onSaveSnippets: (List<VoiceSnippet>) -> Unit,
+    onExportVocabulary: () -> Unit,
+    onImportVocabulary: () -> Unit,
+    onDismissBackupStatus: () -> Unit,
 ) {
     var spoken by remember { mutableStateOf("") }
     var replacement by remember { mutableStateOf("") }
@@ -736,6 +751,52 @@ private fun VocabularyTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        item {
+            SottoCard {
+                Text("Local Backup (JSON)", color = SottoColors.Foreground, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(
+                    "Export or restore your dictionary, voice snippets, and per-app tone rules via Android's file picker.",
+                    color = SottoColors.Muted,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onExportVocabulary,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SottoColors.Foreground,
+                            contentColor = SottoColors.OnForeground,
+                        ),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Export JSON", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = onImportVocabulary,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import JSON", fontSize = 12.sp)
+                    }
+                }
+                if (backupStatus != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SottoColors.SurfaceElevated)
+                            .clickable(onClick = onDismissBackupStatus)
+                            .padding(10.dp),
+                    ) {
+                        Text(backupStatus, color = SottoColors.Foreground, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
         item {
             SottoCard {
                 Text("Personal Dictionary", color = SottoColors.Foreground, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
@@ -864,6 +925,8 @@ private fun VocabularyTab(
 @Composable
 private fun PreferencesTab(
     settings: SottoSettings,
+    onThemeChange: (ThemePreference) -> Unit,
+    onPreferBluetoothMic: (Boolean) -> Unit,
     onAutoReturn: (Boolean) -> Unit,
     onAutoStartListening: (Boolean) -> Unit,
     onHapticFeedback: (Boolean) -> Unit,
@@ -873,14 +936,63 @@ private fun PreferencesTab(
     onSmartPunctuation: (Boolean) -> Unit,
     onSaveAppStyles: (List<AppStyleRule>) -> Unit,
 ) {
+    var customAppLabel by remember { mutableStateOf("") }
+    var customAppPkg by remember { mutableStateOf("") }
+
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
             SottoCard {
+                Text("Appearance", color = SottoColors.Foreground, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        ThemePreference.SYSTEM to "System",
+                        ThemePreference.DARK to "Dark",
+                        ThemePreference.LIGHT to "Light",
+                    ).forEach { (pref, label) ->
+                        val selected = settings.themePreference == pref
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) SottoColors.AccentSoft else SottoColors.SurfaceElevated)
+                                .border(
+                                    1.dp,
+                                    if (selected) SottoColors.Accent else SottoColors.Border,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable { onThemeChange(pref) }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) SottoColors.Accent else SottoColors.Foreground,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            SottoCard {
                 Text("Dictation Behavior", color = SottoColors.Foreground, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "Prefer Bluetooth / headset mic",
+                    subtitle = "Automatically route to connected BT earbuds or USB/wired headset",
+                    checked = settings.preferBluetoothMic,
+                    onCheckedChange = onPreferBluetoothMic,
+                )
                 ToggleRow(
                     title = "Remove filler words",
                     subtitle = "Strip \"um\", \"uh\", repeated words, and starter fillers",
@@ -941,7 +1053,45 @@ private fun PreferencesTab(
         item {
             SottoCard {
                 Text("Per-App Tone Rules", color = SottoColors.Foreground, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                Text("Tap a rule to cycle Casual / Natural / Formal.", color = SottoColors.Muted, fontSize = 12.sp)
+                Text("Tap a rule to cycle Casual / Natural / Formal, or add any app by package name.", color = SottoColors.Muted, fontSize = 12.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = customAppLabel,
+                        onValueChange = { customAppLabel = it },
+                        label = { Text("App name") },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.9f),
+                        colors = sottoTextFieldColors(),
+                    )
+                    OutlinedTextField(
+                        value = customAppPkg,
+                        onValueChange = { customAppPkg = it },
+                        label = { Text("Package (e.g. com.slack)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.3f),
+                        colors = sottoTextFieldColors(),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        val pkg = customAppPkg.trim()
+                        val label = customAppLabel.trim().ifEmpty { pkg }
+                        if (pkg.contains(".")) {
+                            val updated = settings.appStyles.filterNot { it.packageName == pkg } +
+                                AppStyleRule(pkg, label, StyleTone.NATURAL)
+                            onSaveAppStyles(updated)
+                            customAppLabel = ""
+                            customAppPkg = ""
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SottoColors.Accent, contentColor = Color(0xFF111111)),
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add app rule")
+                }
                 Spacer(Modifier.height(10.dp))
                 settings.appStyles.forEach { rule ->
                     Row(
@@ -973,6 +1123,17 @@ private fun PreferencesTab(
                                 .background(SottoColors.AccentSoft)
                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                         )
+                        IconButton(
+                            onClick = { onSaveAppStyles(settings.appStyles.filterNot { it.packageName == rule.packageName }) },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "Remove rule",
+                                tint = SottoColors.Muted,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
                     }
                 }
             }

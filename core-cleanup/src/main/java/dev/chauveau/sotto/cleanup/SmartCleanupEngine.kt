@@ -75,6 +75,57 @@ class SmartCleanupEngine(
         return CleanupResult(finalized, usedSmartLlm = true, cleanupMs = elapsedMs(t0))
     }
 
+    /**
+     * Select-to-rewrite: applies a spoken editing instruction (e.g. "make this more concise",
+     * "translate to French") to highlighted text using the local GGUF LLM.
+     */
+    suspend fun rewriteSelection(
+        selectedText: String,
+        instruction: String,
+        settings: SottoSettings,
+        context: DictationContext,
+    ): CleanupResult? {
+        val t0 = System.nanoTime()
+        val llmModel = settings.activeLlmModel() ?: return null
+        if (context.isPasswordField || !File(llmModel.filePath).exists() || !LlamaNativeBridge.isAvailable()) {
+            return null
+        }
+
+        val rewritten = withContext(Dispatchers.Default) {
+            mutex.withLock {
+                val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                if (loadedModelPath != llmModel.filePath) {
+                    val ok = LlamaNativeBridge.nativeLoadModel(llmModel.filePath, threads)
+                    if (!ok) return@withLock null
+                    loadedModelPath = llmModel.filePath
+                }
+
+                val isQwen3 = llmModel.filePath.contains("qwen3", ignoreCase = true) ||
+                    llmModel.displayName.contains("qwen3", ignoreCase = true)
+                val noThink = if (isQwen3) " /no_think" else ""
+                val systemPrompt = "You are an inline text editor. Apply the user's spoken instruction to the selected text. " +
+                    "Output ONLY the edited text with no quotes, markdown fences, or commentary.$noThink"
+                val userPrompt = "Instruction: ${instruction.trim()}\n\nSelected text:\n${selectedText.trim()}"
+                val maxTokens = (selectedText.length / 2 + 96).coerceIn(96, 384)
+                val raw = LlamaNativeBridge.nativeRewrite(
+                    systemPrompt = systemPrompt,
+                    userText = userPrompt,
+                    maxTokens = maxTokens,
+                    timeoutMs = 7000L,
+                ) ?: return@withLock null
+
+                sanitizeLlmOutput(raw)
+            }
+        }
+
+        if (rewritten.isNullOrBlank()) return null
+        return CleanupResult(
+            text = rewritten.trim(),
+            usedSmartLlm = true,
+            cleanupMs = elapsedMs(t0),
+        )
+    }
+
     suspend fun unloadLlm() = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (loadedModelPath != null && LlamaNativeBridge.ensureLibraryLoaded()) {

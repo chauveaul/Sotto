@@ -28,6 +28,7 @@ class MainActivity : ComponentActivity() {
     private val isImeEnabled = mutableStateOf(false)
     private val importStatus = mutableStateOf<String?>(null)
     private val isImporting = mutableStateOf(false)
+    private val vocabBackupStatus = mutableStateOf<String?>(null)
     private var pendingCatalogSpec: OfficialModelSpec? = null
 
     private val app: SottoApplication
@@ -72,20 +73,60 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private val exportVocabLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri == null) return@registerForActivityResult
+            lifecycleScope.launch {
+                val result = runCatching {
+                    val json = app.preferences.exportVocabularyJson()
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("Cannot open destination file")
+                }
+                vocabBackupStatus.value = if (result.isSuccess) {
+                    "Exported dictionary, snippets & tone rules to JSON."
+                } else {
+                    "Export failed: ${result.exceptionOrNull()?.message ?: "unknown error"}"
+                }
+            }
+        }
+
+    private val importVocabLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            lifecycleScope.launch {
+                val result = runCatching {
+                    val raw = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                        it.readText()
+                    } ?: error("Cannot open selected file")
+                    app.preferences.importVocabularyJson(raw)
+                }
+                vocabBackupStatus.value = result.fold(
+                    onSuccess = { b ->
+                        "Imported ${b.dictionary.size} terms, ${b.snippets.size} snippets & ${b.appStyles.size} app rules."
+                    },
+                    onFailure = { err ->
+                        "Import failed: ${err.message ?: "invalid JSON"}"
+                    },
+                )
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         refreshSystemState()
 
         setContent {
-            SottoTheme {
-                val settings by app.preferences.settingsFlow.collectAsState(initial = dev.chauveau.sotto.storage.SottoSettings())
+            val settings by app.preferences.settingsFlow.collectAsState(initial = dev.chauveau.sotto.storage.SottoSettings())
+            SottoTheme(themePreference = settings.themePreference) {
                 SottoSettingsApp(
                     settings = settings,
                     hasMicPermission = hasMicPermission.value,
                     isImeEnabled = isImeEnabled.value,
                     isImporting = isImporting.value,
                     importStatus = importStatus.value,
+                    vocabBackupStatus = vocabBackupStatus.value,
                     onRequestMic = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                     onOpenImeSettings = {
                         startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -100,6 +141,13 @@ class MainActivity : ComponentActivity() {
                         pendingCatalogSpec = spec
                         modelPickerLauncher.launch(arrayOf("*/*"))
                     },
+                    onExportVocabulary = {
+                        exportVocabLauncher.launch("sotto-vocabulary-backup.json")
+                    },
+                    onImportVocabulary = {
+                        importVocabLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
+                    onDismissVocabStatus = { vocabBackupStatus.value = null },
                     onDismissImportStatus = { importStatus.value = null },
                     preferences = app.preferences,
                 )

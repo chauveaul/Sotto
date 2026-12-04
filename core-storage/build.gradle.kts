@@ -7,10 +7,27 @@ plugins {
 android {
     namespace = "dev.chauveau.sotto.storage"
     compileSdk = 35
+    ndkVersion = "27.1.12297006"
 
     defaultConfig {
         minSdk = 29
         consumerProguardFiles("consumer-rules.pro")
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     compileOptions {

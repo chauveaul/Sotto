@@ -51,7 +51,7 @@ class MainActivity : ComponentActivity() {
             }
             lifecycleScope.launch {
                 val result = app.modelImporter.importFromUri(uri, expectedSpec = expectedSpec) { progress ->
-                    importStatus.value = progress
+                    runOnUiThread { importStatus.value = progress }
                 }
                 when (result) {
                     is ImportResult.AsrImported -> {

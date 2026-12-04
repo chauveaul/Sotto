@@ -32,6 +32,31 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".speech.VoiceRecognitionActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/ime_name"
+            android:theme="@style/Theme.Sotto.Overlay">
+            <intent-filter>
+                <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".speech.TranscribeAudioActivity"
+            android:exported="true"
+            android:label="Transcribe with Sotto"
+            android:theme="@style/Theme.Sotto">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/ogg" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".ime.SottoImeService"
             android:exported="true"
@@ -43,6 +68,29 @@
             <meta-data
                 android:name="android.view.im"
                 android:resource="@xml/sotto_ime_method" />
+        </service>
+
+        <service
+            android:name=".speech.SottoRecognitionService"
+            android:exported="true"
+            android:label="@string/ime_name">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.speech"
+                android:resource="@xml/sotto_recognition_service" />
+        </service>
+
+        <service
+            android:name=".speech.SottoQuickTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_monochrome"
+            android:label="Sotto Dictate"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
     </application>
 </manifest>

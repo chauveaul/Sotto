@@ -33,4 +33,12 @@ class AudioCaptureControllerTest {
         val sliced = SileroVadProcessor.packSegmentsIntoChunks(longSeg)
         assertEquals(3, sliced.size)
     }
+
+    @Test
+    fun resamples48kHzAudioTo16kHzCleanly() {
+        val input = FloatArray(48_000) { i -> kotlin.math.sin(2.0 * Math.PI * 440.0 * i / 48_000.0).toFloat() }
+        val out = AudioFileDecoder.resampleLinear(input, 48_000, 16_000)
+        assertEquals(16_000, out.size)
+        assertTrue(out.maxOf { abs(it) } > 0.9f)
+    }
 }

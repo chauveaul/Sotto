@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chauveau.sotto.cleanup.LlamaNativeBridge
 import dev.chauveau.sotto.storage.AppStyleRule
+import dev.chauveau.sotto.storage.CapitalizationMode
 import dev.chauveau.sotto.storage.CleanupMode
 import dev.chauveau.sotto.storage.DictionaryEntry
 import dev.chauveau.sotto.storage.OfficialModelCatalog
@@ -202,6 +203,8 @@ fun SottoSettingsApp(
                 else -> PreferencesTab(
                     settings = settings,
                     onThemeChange = { theme -> scope.launch { preferences.setThemePreference(theme) } },
+                    onCapitalizationChange = { mode -> scope.launch { preferences.setCapitalizationMode(mode) } },
+                    onDefaultToneChange = { tone -> scope.launch { preferences.setDefaultTone(tone) } },
                     onPreferBluetoothMic = { v -> scope.launch { preferences.setPreferBluetoothMic(v) } },
                     onAutoReturn = { v -> scope.launch { preferences.setAutoReturnToPreviousIme(v) } },
                     onAutoStartListening = { v -> scope.launch { preferences.setAutoStartListening(v) } },
@@ -926,6 +929,8 @@ private fun VocabularyTab(
 private fun PreferencesTab(
     settings: SottoSettings,
     onThemeChange: (ThemePreference) -> Unit,
+    onCapitalizationChange: (CapitalizationMode) -> Unit,
+    onDefaultToneChange: (StyleTone) -> Unit,
     onPreferBluetoothMic: (Boolean) -> Unit,
     onAutoReturn: (Boolean) -> Unit,
     onAutoStartListening: (Boolean) -> Unit,
@@ -975,6 +980,84 @@ private fun PreferencesTab(
                                 text = label,
                                 color = if (selected) SottoColors.Accent else SottoColors.Foreground,
                                 fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            SottoCard {
+                Text("Writing Style & Capitalization", color = SottoColors.Foreground, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                Text("Default tone (Casual drops trailing periods)", color = SottoColors.Muted, fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        StyleTone.CASUAL to "Casual",
+                        StyleTone.NATURAL to "Natural",
+                        StyleTone.FORMAL to "Formal",
+                    ).forEach { (tone, label) ->
+                        val selected = settings.defaultTone == tone
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) SottoColors.AccentSoft else SottoColors.SurfaceElevated)
+                                .border(
+                                    1.dp,
+                                    if (selected) SottoColors.Accent else SottoColors.Border,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable { onDefaultToneChange(tone) }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) SottoColors.Accent else SottoColors.Foreground,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("Capitalization", color = SottoColors.Muted, fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        CapitalizationMode.AUTO to "Auto",
+                        CapitalizationMode.LOWERCASE to "lowercase",
+                        CapitalizationMode.PRESERVE to "Preserve",
+                    ).forEach { (mode, label) ->
+                        val selected = settings.capitalizationMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) SottoColors.AccentSoft else SottoColors.SurfaceElevated)
+                                .border(
+                                    1.dp,
+                                    if (selected) SottoColors.Accent else SottoColors.Border,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable { onCapitalizationChange(mode) }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) SottoColors.Accent else SottoColors.Foreground,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }

@@ -1,5 +1,6 @@
 package dev.chauveau.sotto.cleanup
 
+import dev.chauveau.sotto.storage.CapitalizationMode
 import dev.chauveau.sotto.storage.DictionaryEntry
 import dev.chauveau.sotto.storage.StyleTone
 import dev.chauveau.sotto.storage.VoiceSnippet
@@ -14,6 +15,7 @@ data class DictationContext(
 data class FastCleanupOptions(
     val removeFillers: Boolean = true,
     val smartPunctuation: Boolean = true,
+    val capitalizationMode: CapitalizationMode = CapitalizationMode.AUTO,
     val dictionary: List<DictionaryEntry> = emptyList(),
     val snippets: List<VoiceSnippet> = emptyList(),
 )
@@ -72,7 +74,13 @@ class FastCleanupEngine {
         text = normalizeSpacingAndPunctuation(text)
 
         // 8. Sentence capitalization & tone rules
-        text = applyCapitalizationAndTone(text, context, options.smartPunctuation)
+        text = applyCapitalizationAndTone(
+            input = text,
+            context = context,
+            smartPunctuation = options.smartPunctuation,
+            capitalizationMode = options.capitalizationMode,
+            dictionary = options.dictionary,
+        )
 
         // 9. Context-aware leading space based on text before cursor
         return applyLeadingSpace(text, context.textBeforeCursor)
@@ -152,37 +160,49 @@ class FastCleanupEngine {
         input: String,
         context: DictationContext,
         smartPunctuation: Boolean,
+        capitalizationMode: CapitalizationMode = CapitalizationMode.AUTO,
+        dictionary: List<DictionaryEntry> = emptyList(),
     ): String {
         if (input.isEmpty()) return ""
         var text = input
 
-        // Always capitalize standalone pronoun "i" and contractions ("i'm", "i'll", "i've", "i'd")
-        text = STANDALONE_I_REGEX.replace(text) { m -> "I" + m.groupValues[1] }
+        when (capitalizationMode) {
+            CapitalizationMode.LOWERCASE -> {
+                text = text.lowercase()
+                // Re-apply explicit dictionary terms so branded casing (e.g. GrapheneOS) is preserved
+                text = applyDictionary(text, dictionary)
+            }
+            CapitalizationMode.PRESERVE -> Unit
+            CapitalizationMode.AUTO -> {
+                // Always capitalize standalone pronoun "i" and contractions ("i'm", "i'll", "i've", "i'd")
+                text = STANDALONE_I_REGEX.replace(text) { m -> "I" + m.groupValues[1] }
 
-        // Capitalize after sentence-ending punctuation
-        text = AFTER_SENTENCE_REGEX.replace(text) { m ->
-            m.groupValues[1] + m.groupValues[2].uppercase()
-        }
+                // Capitalize after sentence-ending punctuation
+                text = AFTER_SENTENCE_REGEX.replace(text) { m ->
+                    m.groupValues[1] + m.groupValues[2].uppercase()
+                }
 
-        val atSentenceStart = isAtSentenceStart(context.textBeforeCursor)
-        val firstChar = text[0]
-        if (atSentenceStart && firstChar.isLowerCase() && context.tone != StyleTone.CASUAL) {
-            text = firstChar.uppercaseChar() + text.substring(1)
-        } else if (!atSentenceStart && firstChar.isUpperCase() && !isPreservedCapital(text)) {
-            // Mid-sentence continuation: lowercase first letter unless it's "I" or an acronym/dictionary word
-            text = firstChar.lowercaseChar() + text.substring(1)
+                val atSentenceStart = isAtSentenceStart(context.textBeforeCursor)
+                val firstChar = text[0]
+                if (atSentenceStart && firstChar.isLowerCase() && context.tone != StyleTone.CASUAL) {
+                    text = firstChar.uppercaseChar() + text.substring(1)
+                } else if (!atSentenceStart && firstChar.isUpperCase() && !isPreservedCapital(text)) {
+                    // Mid-sentence continuation: lowercase first letter unless it's "I" or an acronym/dictionary word
+                    text = firstChar.lowercaseChar() + text.substring(1)
+                }
+            }
         }
 
         if (smartPunctuation && !context.isPasswordField) {
             when (context.tone) {
                 StyleTone.CASUAL -> {
-                    // Casual messaging tone: drop a single trailing period on short messages
-                    if (text.endsWith(".") && !text.endsWith("..") && text.count { it == '.' } == 1) {
+                    // Casual messaging tone: drop a trailing lone period (keep "...", "?", "!")
+                    if (text.endsWith(".") && !text.endsWith("..")) {
                         text = text.dropLast(1)
                     }
                 }
                 StyleTone.FORMAL -> {
-                    if (text.last().isLetterOrDigit()) {
+                    if (text.isNotEmpty() && text.last().isLetterOrDigit()) {
                         text = "$text."
                     }
                 }

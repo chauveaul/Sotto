@@ -36,6 +36,7 @@ class SmartCleanupEngine(
         val fastOptions = FastCleanupOptions(
             removeFillers = settings.removeFillers,
             smartPunctuation = settings.smartPunctuation,
+            capitalizationMode = settings.capitalizationMode,
             dictionary = settings.dictionary,
             snippets = settings.snippets,
         )

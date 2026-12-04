@@ -31,6 +31,8 @@ class SottoPreferencesStore(context: Context) {
         val ACTIVE_LLM_ID = stringPreferencesKey("active_llm_id")
         val CLEANUP_MODE = stringPreferencesKey("cleanup_mode")
         val THEME_PREFERENCE = stringPreferencesKey("theme_preference")
+        val CAPITALIZATION_MODE = stringPreferencesKey("capitalization_mode")
+        val DEFAULT_TONE = stringPreferencesKey("default_tone")
         val PREFER_BLUETOOTH_MIC = booleanPreferencesKey("prefer_bluetooth_mic")
         val AUTO_RETURN_IME = booleanPreferencesKey("auto_return_ime")
         val AUTO_START_LISTENING = booleanPreferencesKey("auto_start_listening")
@@ -65,6 +67,14 @@ class SottoPreferencesStore(context: Context) {
             ?.let { runCatching { ThemePreference.valueOf(it) }.getOrNull() }
             ?: ThemePreference.DARK
 
+        val capitalizationMode = prefs[Keys.CAPITALIZATION_MODE]
+            ?.let { runCatching { CapitalizationMode.valueOf(it) }.getOrNull() }
+            ?: CapitalizationMode.AUTO
+
+        val defaultTone = prefs[Keys.DEFAULT_TONE]
+            ?.let { runCatching { StyleTone.valueOf(it) }.getOrNull() }
+            ?: StyleTone.NATURAL
+
         val activeLlmId = prefs[Keys.ACTIVE_LLM_ID]
             ?.takeIf { id -> installedLlm.any { it.id == id } }
 
@@ -73,6 +83,8 @@ class SottoPreferencesStore(context: Context) {
             activeLlmModelId = activeLlmId,
             cleanupMode = cleanupMode,
             themePreference = themePreference,
+            capitalizationMode = capitalizationMode,
+            defaultTone = defaultTone,
             preferBluetoothMic = prefs[Keys.PREFER_BLUETOOTH_MIC] ?: true,
             autoReturnToPreviousIme = prefs[Keys.AUTO_RETURN_IME] ?: false,
             autoStartListening = prefs[Keys.AUTO_START_LISTENING] ?: false,
@@ -110,6 +122,14 @@ class SottoPreferencesStore(context: Context) {
 
     suspend fun setThemePreference(theme: ThemePreference) {
         dataStore.edit { it[Keys.THEME_PREFERENCE] = theme.name }
+    }
+
+    suspend fun setCapitalizationMode(mode: CapitalizationMode) {
+        dataStore.edit { it[Keys.CAPITALIZATION_MODE] = mode.name }
+    }
+
+    suspend fun setDefaultTone(tone: StyleTone) {
+        dataStore.edit { it[Keys.DEFAULT_TONE] = tone.name }
     }
 
     suspend fun setPreferBluetoothMic(enabled: Boolean) {

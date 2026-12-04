@@ -23,6 +23,13 @@ enum class ThemePreference {
 }
 
 @Serializable
+enum class CapitalizationMode {
+    AUTO,
+    LOWERCASE,
+    PRESERVE,
+}
+
+@Serializable
 enum class AsrModelKind {
     MOONSHINE_V2,
     MOONSHINE_V1,
@@ -86,6 +93,8 @@ data class SottoSettings(
     val activeLlmModelId: String? = null,
     val cleanupMode: CleanupMode = CleanupMode.FAST,
     val themePreference: ThemePreference = ThemePreference.DARK,
+    val capitalizationMode: CapitalizationMode = CapitalizationMode.AUTO,
+    val defaultTone: StyleTone = StyleTone.NATURAL,
     val preferBluetoothMic: Boolean = true,
     val autoReturnToPreviousIme: Boolean = false,
     val autoStartListening: Boolean = false,
@@ -109,8 +118,8 @@ data class SottoSettings(
         activeLlmModelId?.let { id -> installedLlmModels.firstOrNull { it.id == id } }
 
     fun toneForPackage(packageName: String?): StyleTone {
-        if (packageName.isNullOrBlank()) return StyleTone.NATURAL
-        return appStyles.firstOrNull { it.packageName == packageName }?.tone ?: StyleTone.NATURAL
+        if (packageName.isNullOrBlank()) return defaultTone
+        return appStyles.firstOrNull { it.packageName == packageName }?.tone ?: defaultTone
     }
 
     companion object {

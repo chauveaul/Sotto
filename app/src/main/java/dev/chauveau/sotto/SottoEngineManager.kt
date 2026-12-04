@@ -1,8 +1,10 @@
 package dev.chauveau.sotto
 
 import android.content.Context
+import android.net.Uri
 import dev.chauveau.sotto.asr.SherpaAsrEngine
 import dev.chauveau.sotto.audio.AudioCaptureController
+import dev.chauveau.sotto.audio.AudioFileDecoder
 import dev.chauveau.sotto.audio.SileroVadProcessor
 import dev.chauveau.sotto.cleanup.DictationContext
 import dev.chauveau.sotto.cleanup.SmartCleanupEngine
@@ -126,6 +128,50 @@ class SottoEngineManager(
 
         onStageChange("Cleaning up...")
         val cleaned = cleanupEngine.clean(asr.text, settings, context)
+        scheduleIdleUnloads()
+        return DictationOutcome(
+            text = cleaned.text,
+            rawTranscript = asr.text,
+            asrMs = asr.inferenceMs,
+            cleanupMs = cleaned.cleanupMs,
+            usedSmartLlm = cleaned.usedSmartLlm,
+        )
+    }
+
+    suspend fun transcribeAudioUri(
+        uri: Uri,
+        onStageChange: (String) -> Unit = {},
+    ): DictationOutcome {
+        cancelIdleTimers()
+        onStageChange("Decoding audio...")
+        val decoded = AudioFileDecoder.decodeToChunks(appContext, uri)
+        if (decoded.chunks.isEmpty()) {
+            scheduleIdleUnloads()
+            return DictationOutcome("", "", 0L, 0L, false)
+        }
+
+        val settings = preferences.currentSettings()
+        onStageChange("Loading speech model...")
+        asrEngine.ensureLoaded(settings.activeAsrModel())
+        onStageChange("Transcribing...")
+        val asr = asrEngine.transcribeChunks(
+            chunks = decoded.chunks,
+            sampleRate = AudioCaptureController.SAMPLE_RATE,
+            onChunkProgress = { idx, total ->
+                onStageChange("Transcribing ($idx/$total)...")
+            },
+        )
+        if (asr.text.isBlank()) {
+            scheduleIdleUnloads()
+            return DictationOutcome("", "", asr.inferenceMs, 0L, false)
+        }
+
+        onStageChange("Cleaning up...")
+        val cleaned = cleanupEngine.clean(
+            rawTranscript = asr.text,
+            settings = settings,
+            context = DictationContext(tone = settings.defaultTone),
+        )
         scheduleIdleUnloads()
         return DictationOutcome(
             text = cleaned.text,

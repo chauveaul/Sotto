@@ -1,5 +1,6 @@
 package dev.chauveau.sotto.cleanup
 
+import dev.chauveau.sotto.storage.CapitalizationMode
 import dev.chauveau.sotto.storage.DictionaryEntry
 import dev.chauveau.sotto.storage.StyleTone
 import dev.chauveau.sotto.storage.VoiceSnippet
@@ -122,5 +123,25 @@ class FastCleanupEngineTest {
             context = DictationContext(isPasswordField = true, tone = StyleTone.FORMAL),
         )
         assertEquals("Um correct horse", out)
+    }
+
+    @Test
+    fun supportsLowercaseAndPreserveCapitalizationModes() {
+        val lower = engine.clean(
+            rawTranscript = "Hey I am testing graphene os.",
+            options = FastCleanupOptions(
+                capitalizationMode = CapitalizationMode.LOWERCASE,
+                dictionary = listOf(DictionaryEntry("graphene os", "GrapheneOS")),
+            ),
+            context = DictationContext(tone = StyleTone.CASUAL),
+        )
+        assertEquals("hey i am testing GrapheneOS", lower)
+
+        val preserved = engine.clean(
+            rawTranscript = "already lowercase sentence",
+            options = FastCleanupOptions(capitalizationMode = CapitalizationMode.PRESERVE),
+            context = DictationContext(tone = StyleTone.NATURAL),
+        )
+        assertEquals("already lowercase sentence", preserved)
     }
 }

@@ -169,8 +169,11 @@ class FastCleanupEngine {
         when (capitalizationMode) {
             CapitalizationMode.LOWERCASE -> {
                 text = text.lowercase()
-                // Re-apply explicit dictionary terms so branded casing (e.g. GrapheneOS) is preserved
-                text = applyDictionary(text, dictionary)
+                // Restore explicit dictionary replacements so branded casing (e.g. GrapheneOS) stays intact
+                for (entry in dictionary.sortedByDescending { it.replacement.length }) {
+                    val regex = Regex("""\b${Regex.escape(entry.replacement)}\b""", RegexOption.IGNORE_CASE)
+                    text = regex.replace(text) { entry.replacement }
+                }
             }
             CapitalizationMode.PRESERVE -> Unit
             CapitalizationMode.AUTO -> {

@@ -1,0 +1,4 @@
+.build/
+build/
+# Fetched by scripts/fetch-macos-deps.sh
+Vendor/

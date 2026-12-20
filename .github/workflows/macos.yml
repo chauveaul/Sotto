@@ -1,0 +1,71 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "macos/**"
+      - "scripts/fetch-macos-deps.sh"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "macos/**"
+      - "scripts/fetch-macos-deps.sh"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache fetched macOS deps
+        uses: actions/cache@v4
+        with:
+          path: macos/Sotto/Vendor
+          key: sotto-macos-deps-${{ hashFiles('scripts/fetch-macos-deps.sh') }}
+
+      - name: Fetch pinned dependencies
+        run: ./scripts/fetch-macos-deps.sh
+
+      - name: Unit tests
+        working-directory: macos/Sotto
+        run: swift test
+
+      - name: Build Sotto.app (universal, ad-hoc signed)
+        run: macos/Sotto/build-app.sh
+
+      - name: Check the bundle
+        working-directory: macos/Sotto/build
+        run: |
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" Sotto.app/Contents/Info.plist
+          lipo -archs Sotto.app/Contents/MacOS/Sotto
+          otool -L Sotto.app/Contents/MacOS/Sotto
+          otool -l Sotto.app/Contents/MacOS/Sotto | grep -A2 LC_RPATH
+          codesign --verify --strict --verbose Sotto.app
+
+      - name: Launch smoke test (libraries load, model loads, app stays up)
+        working-directory: macos/Sotto/build
+        run: |
+          ./Sotto.app/Contents/MacOS/Sotto &
+          pid=$!
+          sleep 10
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "Sotto exited during launch"
+            wait "$pid" || true
+            exit 1
+          fi
+          kill "$pid"
+
+      - name: Zip the app
+        working-directory: macos/Sotto/build
+        run: ditto -c -k --keepParent Sotto.app Sotto-macos-universal.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sotto-macos-universal
+          path: macos/Sotto/build/Sotto-macos-universal.zip

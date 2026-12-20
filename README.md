@@ -84,6 +84,10 @@ Sotto collects no data and cannot access the internet. There is no telemetry, an
 - **No dictation history.** Past transcripts are never stored.
 - **Everything stays on-device.** Settings, dictionary, snippets, tone rules, and imported models stay in private app storage and are excluded from cloud backups.
 
+## macOS (preview)
+
+A notch dictation app for macOS 14+ is in [`macos/Sotto`](./macos/Sotto). It is built from source for now; see its README.
+
 ## License
 
 [GNU General Public License v3.0](./LICENSE)

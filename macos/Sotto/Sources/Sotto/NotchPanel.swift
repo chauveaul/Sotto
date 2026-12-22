@@ -1,49 +1,48 @@
 import AppKit
+import SottoCore
 import SwiftUI
 
-/// Where the notch is: the hardware notch on a notched built-in display, else
-/// a menu-bar-high strip at the top centre of the main screen. Same approach
-/// as VibeNotch's Geometry.swift.
-struct NotchGeometry: Equatable {
+/// Screen geometry for anchoring Sotto to the middle of the right edge of the screen.
+struct DockGeometry: Equatable {
     var screenFrame: CGRect
-    var notch: CGRect
-    var hasPhysicalNotch: Bool
+    var visibleFrame: CGRect
 
-    var notchWidth: CGFloat { notch.width }
-    var notchHeight: CGFloat { notch.height }
+    /// Vertical center of the usable screen area on the right edge.
+    var anchorY: CGFloat { visibleFrame.midY }
+    /// Flush right edge of the screen.
+    var anchorRightX: CGFloat { screenFrame.maxX }
 
-    static func current() -> NotchGeometry {
+    static func current(placement: DisplayPlacement = .rightEdge) -> DockGeometry {
         let screens = NSScreen.screens
-        let notched = screens.first { $0.safeAreaInsets.top > 0 }
-        guard let screen = notched ?? NSScreen.main ?? screens.first else {
-            return NotchGeometry(screenFrame: .zero, notch: CGRect(x: 0, y: 0, width: 190, height: 24), hasPhysicalNotch: false)
+        let chosen: NSScreen?
+        switch placement {
+        case .rightEdge:
+            chosen = NSScreen.main ?? screens.first
+        case .activeScreen, .menuBarOnly:
+            let mouse = NSEvent.mouseLocation
+            chosen = screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? screens.first
         }
-        let frame = screen.frame
-        let insetTop = screen.safeAreaInsets.top
-        if insetTop > 0, let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
-            let width = frame.width - left.width - right.width
-            let rect = CGRect(x: frame.minX + left.width, y: frame.maxY - insetTop, width: width, height: insetTop)
-            return NotchGeometry(screenFrame: frame, notch: rect, hasPhysicalNotch: true)
+
+        guard let screen = chosen else {
+            let fallback = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            return DockGeometry(screenFrame: fallback, visibleFrame: fallback)
         }
-        let menuBar = max(24, frame.maxY - screen.visibleFrame.maxY)
-        let width: CGFloat = 190
-        let rect = CGRect(x: frame.midX - width / 2, y: frame.maxY - menuBar, width: width, height: menuBar)
-        return NotchGeometry(screenFrame: frame, notch: rect, hasPhysicalNotch: false)
+        return DockGeometry(screenFrame: screen.frame, visibleFrame: screen.visibleFrame)
     }
 }
 
-/// A borderless, transparent panel pinned over the notch, above the menu bar.
-/// It never becomes key, so the app you are dictating into keeps keyboard
-/// focus and receives the paste.
+/// A borderless, transparent panel pinned flush to the middle of the right screen edge.
+/// It never becomes key, so the app you are dictating into keeps keyboard focus
+/// and receives the paste.
 final class NotchPanel: NSPanel {
-    static let size = CGSize(width: 460, height: 150)
+    static let size = CGSize(width: 290, height: 240)
 
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
+        level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         isMovable = false
         isReleasedWhenClosed = false

@@ -1,237 +1,372 @@
 import AppKit
+import SottoCore
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// The notch silhouette: concave top corners that flow out of the menu bar and
-/// rounded bottom corners, as in VibeNotch.
-struct TopNotchShape: Shape {
-    var topRadius: CGFloat
-    var bottomRadius: CGFloat
+enum Motion {
+    static var reduce: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    static var standard: Animation {
+        reduce ? .easeInOut(duration: 0.16) : .spring(response: 0.30, dampingFraction: 0.84)
+    }
+}
 
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(topRadius, bottomRadius) }
-        set {
-            topRadius = newValue.first
-            bottomRadius = newValue.second
-        }
+/// Visual tokens matching Sotto's obsidian & warm amber design system.
+enum Palette {
+    static let surface = Color(red: 0.078, green: 0.086, blue: 0.106)       // #14161B
+    static let surfaceElevated = Color(red: 0.118, green: 0.129, blue: 0.157) // #1E2128
+    static let border = Color(red: 0.176, green: 0.192, blue: 0.235)        // #2D313C
+    static let textPrimary = Color(red: 0.945, green: 0.953, blue: 0.969)   // #F1F3F7
+    static let textSecondary = Color(red: 0.545, green: 0.573, blue: 0.635) // #8B92A2
+
+    static let amber = Color(red: 0.961, green: 0.651, blue: 0.137)         // #F5A623
+    static let amberBright = Color(red: 0.988, green: 0.749, blue: 0.294)   // #FCBF4B
+    static let amberDeep = Color(red: 0.902, green: 0.557, blue: 0.082)     // #E68E15
+    static let amberFill = Color(red: 0.165, green: 0.125, blue: 0.067)     // #2A2011
+    static let amberBorder = Color(red: 0.412, green: 0.294, blue: 0.106)   // #694B1B
+
+    static let emerald = Color(red: 0.239, green: 0.863, blue: 0.518)       // #3DDC84
+}
+
+/// Right-edge flush shape: flat along the right screen edge, smoothly rounded on the left.
+struct FlushRightShape: Shape {
+    var radius: CGFloat
+
+    var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
     }
 
     func path(in r: CGRect) -> Path {
-        let t = min(topRadius, r.width / 4, r.height)
-        let b = min(bottomRadius, (r.width - 2 * t) / 2, max(0, r.height - t))
-        let k: CGFloat = 0.44771525
+        let cr = min(radius, r.width, r.height / 2)
         var p = Path()
-        p.move(to: CGPoint(x: r.minX, y: r.minY))
-        p.addCurve(
-            to: CGPoint(x: r.minX + t, y: r.minY + t),
-            control1: CGPoint(x: r.minX + t * (1 - k), y: r.minY),
-            control2: CGPoint(x: r.minX + t, y: r.minY + t * k))
-        p.addLine(to: CGPoint(x: r.minX + t, y: r.maxY - b))
-        p.addCurve(
-            to: CGPoint(x: r.minX + t + b, y: r.maxY),
-            control1: CGPoint(x: r.minX + t, y: r.maxY - b * k),
-            control2: CGPoint(x: r.minX + t + b * k, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.maxX - t - b, y: r.maxY))
-        p.addCurve(
-            to: CGPoint(x: r.maxX - t, y: r.maxY - b),
-            control1: CGPoint(x: r.maxX - t - b * k, y: r.maxY),
-            control2: CGPoint(x: r.maxX - t, y: r.maxY - b * k))
-        p.addLine(to: CGPoint(x: r.maxX - t, y: r.minY + t))
-        p.addCurve(
-            to: CGPoint(x: r.maxX, y: r.minY),
-            control1: CGPoint(x: r.maxX - t, y: r.minY + t * k),
-            control2: CGPoint(x: r.maxX - t * (1 - k), y: r.minY))
+        p.move(to: CGPoint(x: r.maxX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX + cr, y: r.minY))
+        p.addArc(
+            center: CGPoint(x: r.minX + cr, y: r.minY + cr),
+            radius: cr,
+            startAngle: .degrees(270),
+            endAngle: .degrees(180),
+            clockwise: true
+        )
+        p.addLine(to: CGPoint(x: r.minX, y: r.maxY - cr))
+        p.addArc(
+            center: CGPoint(x: r.minX + cr, y: r.maxY - cr),
+            radius: cr,
+            startAngle: .degrees(180),
+            endAngle: .degrees(90),
+            clockwise: true
+        )
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
         p.closeSubpath()
         return p
     }
 }
 
-enum Motion {
-    static var reduce: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    static var standard: Animation {
-        reduce ? .easeInOut(duration: 0.18) : .spring(response: 0.38, dampingFraction: 0.80)
-    }
-}
+/// 3-sided hairline stroke (top, left, bottom) leaving the right screen-edge seam completely clean.
+struct FlushRightBorder: Shape {
+    var radius: CGFloat
 
-enum Palette {
-    static let accent = Color(red: 0.24, green: 0.86, blue: 0.52)  // Sotto green (#3DDC84)
-    static let recording = Color(red: 1.0, green: 0.27, blue: 0.23)
-    static let secondary = Color.white.opacity(0.6)
+    var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+
+    func path(in r: CGRect) -> Path {
+        let inset: CGFloat = 0.5
+        let cr = min(radius, r.width - inset, (r.height - 2 * inset) / 2)
+        var p = Path()
+        p.move(to: CGPoint(x: r.maxX, y: r.minY + inset))
+        p.addLine(to: CGPoint(x: r.minX + inset + cr, y: r.minY + inset))
+        p.addArc(
+            center: CGPoint(x: r.minX + inset + cr, y: r.minY + inset + cr),
+            radius: cr,
+            startAngle: .degrees(270),
+            endAngle: .degrees(180),
+            clockwise: true
+        )
+        p.addLine(to: CGPoint(x: r.minX + inset, y: r.maxY - inset - cr))
+        p.addArc(
+            center: CGPoint(x: r.minX + inset + cr, y: r.maxY - inset - cr),
+            radius: cr,
+            startAngle: .degrees(180),
+            endAngle: .degrees(90),
+            clockwise: true
+        )
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - inset))
+        return p
+    }
 }
 
 struct NotchRootView: View {
     @ObservedObject var model: DictationController
 
-    var body: some View {
-        let size = model.silhouetteSize
-        let t = model.topRadius
-        ZStack(alignment: .top) {
-            TopNotchShape(topRadius: t, bottomRadius: model.bottomRadius)
-                .fill(Color.black)
-            VStack(spacing: 0) {
-                restingStrip
-                    .frame(height: model.geometry.notchHeight)
-                if model.isOpen {
-                    openContent
-                        .padding(.horizontal, t + 14)
-                        .frame(maxHeight: .infinity)
-                        .transition(.opacity)
-                }
-            }
-        }
-        .frame(width: size.width, height: size.height)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(Motion.standard, value: model.layoutKey)
-        .environment(\.colorScheme, .dark)
+    private var isRecording: Bool {
+        if case .recording = model.state { return true }
+        return false
     }
 
-    /// The strip level with the notch: a status dot in the right "ear".
-    private var restingStrip: some View {
-        HStack {
-            Spacer()
-            Circle()
-                .fill(model.dotColor)
-                .frame(width: 6, height: 6)
-                .shadow(color: model.dotColor.opacity(0.8), radius: 3)
-                .padding(.trailing, model.geometry.hasPhysicalNotch ? model.topRadius + 10 : 0)
-            if !model.geometry.hasPhysicalNotch { Spacer() }
+    private var cornerRadius: CGFloat {
+        switch model.state {
+        case .idle where !model.hovered: return 10
+        case .recording: return 14
+        case .transcribing: return 12
+        case .done: return 12
+        default: return 15
+        }
+    }
+
+    private var strokeColor: Color {
+        if isRecording {
+            return Palette.amberBorder.opacity(0.65 + 0.35 * Double(model.audioEnergy))
+        }
+        return Palette.border
+    }
+
+    var body: some View {
+        let size = model.silhouetteSize
+        let cr = cornerRadius
+
+        ZStack {
+            FlushRightShape(radius: cr)
+                .fill(Palette.surface)
+                .overlay(
+                    FlushRightBorder(radius: cr)
+                        .stroke(strokeColor, lineWidth: 1)
+                )
+                .shadow(
+                    color: (isRecording ? Palette.amber.opacity(0.18) : Color.black.opacity(0.35)),
+                    radius: isRecording ? 12 : (model.isOpen ? 12 : 5),
+                    x: -3,
+                    y: 1
+                )
+
+            content
+        }
+        .frame(width: size.width, height: size.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        .animation(Motion.standard, value: model.layoutKey)
+        .environment(\.colorScheme, .dark)
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            handleFileDrop(providers)
         }
     }
 
     @ViewBuilder
-    private var openContent: some View {
+    private var content: some View {
         switch model.state {
+        case .idle where !model.hovered:
+            restingHandle
         case .idle:
-            IdleMenu(model: model)
-        case .recording(let started):
-            RecordingRow(levels: model.levels, started: started, stop: model.finish, cancel: model.cancel)
+            IdleDrawerContent(model: model)
+                .transition(.opacity)
+        case .recording:
+            VerticalRecordingStrip(
+                levels: model.levels,
+                isMicSilent: model.isMicSilent,
+                isRewriteMode: model.isRewriteMode,
+                stop: model.finish
+            )
+            .transition(.opacity)
         case .transcribing:
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text("Transcribing…").font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
-            }
+            VerticalTranscribingStrip()
+                .transition(.opacity)
         case .done(let message):
-            Label(message, systemImage: "checkmark.circle.fill")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Palette.accent)
-                .lineLimit(2)
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(Palette.emerald)
+                    .frame(width: 6, height: 6)
+                Text(message)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Palette.textPrimary)
+                    .lineLimit(1)
+                if model.canUndo {
+                    Spacer(minLength: 2)
+                    Button("Undo", action: model.undoLast)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Palette.textSecondary)
+                }
+            }
+            .padding(.horizontal, 11)
+            .transition(.opacity)
         case .failed(let message):
-            Label(message, systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.orange)
-                .lineLimit(2)
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Palette.amber)
+                Text(message)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Palette.textPrimary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 11)
+            .transition(.opacity)
         }
+    }
+
+    /// Ultra-slim flush right-edge tab showing 5 subtle horizontal amber bars
+    /// that expand into the live vertical waveform when dictating.
+    private var restingHandle: some View {
+        VStack(spacing: 3.5) {
+            let widths: [CGFloat] = [4, 7, 10, 7, 4]
+            ForEach(Array(widths.enumerated()), id: \.offset) { _, w in
+                Capsule()
+                    .fill(
+                        model.engineError != nil
+                            ? Color.orange
+                            : (model.isEngineReady ? Palette.amber.opacity(0.88) : Palette.textSecondary.opacity(0.6))
+                    )
+                    .frame(width: w, height: 2.2)
+            }
+        }
+        .shadow(color: Palette.amber.opacity(0.35), radius: 3)
+        .padding(.leading, 1)
+    }
+
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let first = providers.first else { return false }
+        first.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            guard let data = item as? Data,
+                let url = URL(dataRepresentation: data, relativeTo: nil)
+            else { return }
+            Task { @MainActor in
+                model.transcribeAudioFile(url: url)
+            }
+        }
+        return true
     }
 }
 
-/// Shown when you hover the dot: start dictation, the hotkey, and any
-/// permission that is still missing.
-struct IdleMenu: View {
-    @ObservedObject var model: DictationController
+// MARK: - Vertical Recording Waveform Strip
 
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Button(action: model.toggle) {
-                    Label("Dictate", systemImage: "mic.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Palette.accent))
-                        .foregroundStyle(.black)
-                }
-                .buttonStyle(.plain)
-                Text(GlobalHotKey.defaultLabel)
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                    .foregroundStyle(Palette.secondary)
-                Spacer()
-                Button(action: { NSApp.terminate(nil) }) {
-                    Image(systemName: "power").foregroundStyle(Palette.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Quit Sotto")
-            }
-            if !model.micGranted || !model.axTrusted || model.engineError != nil {
-                HStack(spacing: 12) {
-                    if !model.micGranted {
-                        Button("Allow microphone", action: model.requestMicrophone)
-                    }
-                    if !model.axTrusted {
-                        Button("Allow pasting", action: model.requestAccessibility)
-                    }
-                    if let err = model.engineError {
-                        Text(err).foregroundStyle(.orange).lineLimit(1)
-                    }
-                    Spacer()
-                }
-                .font(.system(size: 11, weight: .medium))
-                .buttonStyle(.plain)
-                .foregroundStyle(Palette.accent)
-            }
-        }
-    }
-}
-
-/// The live waveform with a timer, a stop button and a cancel button.
-struct RecordingRow: View {
+/// Sleek flush right-edge vertical strip whose horizontal amber bars respond
+/// live to incoming speech. Click anywhere on it (or press the hotkey) to stop
+/// and insert; press Esc to cancel.
+private struct VerticalRecordingStrip: View {
     let levels: [Float]
-    let started: Date
+    let isMicSilent: Bool
+    let isRewriteMode: Bool
     let stop: @MainActor () -> Void
-    let cancel: @MainActor () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Button(action: cancel) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(Palette.secondary)
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(Color.white.opacity(0.12)))
-            }
-            .buttonStyle(.plain)
-            .help("Cancel")
-
-            Waveform(levels: levels)
-                .frame(maxWidth: .infinity)
-
-            TimelineView(.periodic(from: started, by: 0.5)) { ctx in
-                Text(Self.format(ctx.date.timeIntervalSince(started)))
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Palette.secondary)
-            }
-
-            Button(action: stop) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.white)
-                    .frame(width: 9, height: 9)
-                    .frame(width: 26, height: 26)
-                    .background(Circle().fill(Palette.recording))
-            }
-            .buttonStyle(.plain)
-            .help("Stop and insert")
-        }
-    }
-
-    static func format(_ seconds: TimeInterval) -> String {
-        let s = max(0, Int(seconds))
-        return String(format: "%d:%02d", s / 60, s % 60)
-    }
-}
-
-/// Symmetric bars with the low speech bands in the middle.
-struct Waveform: View {
-    let levels: [Float]
 
     var body: some View {
         let half = Array(levels.prefix(8))
         let bars: [Float] = Array(half.reversed()) + half
-        HStack(alignment: .center, spacing: 3) {
-            ForEach(Array(bars.enumerated()), id: \.offset) { _, level in
-                Capsule()
-                    .fill(Color.white.opacity(0.55 + 0.45 * Double(level)))
-                    .frame(width: 3, height: 3 + 20 * CGFloat(level))
+        let center = Double(bars.count - 1) / 2.0
+
+        Button(action: stop) {
+            VStack(spacing: 5) {
+                if isRewriteMode {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.amberBright)
+                }
+
+                VStack(alignment: .center, spacing: 3.5) {
+                    ForEach(Array(bars.enumerated()), id: \.offset) { idx, level in
+                        let dist = abs(Double(idx) - center) / max(center, 1)
+                        let envelope = max(0.32, 1.0 - dist * 0.58)
+                        let w = 4.0 + 19.0 * CGFloat(level) * CGFloat(envelope)
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Palette.amberBright.opacity(0.70 + 0.30 * (1 - dist)),
+                                        Palette.amber.opacity(0.55 + 0.45 * (1 - dist)),
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: w, height: 2.6)
+                    }
+                }
+                .animation(.easeOut(duration: 0.07), value: levels)
+
+                if isMicSilent {
+                    Image(systemName: "mic.slash.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Palette.amberBright)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Click to stop & insert · Esc to cancel")
+    }
+}
+
+/// Subtle breathing vertical amber bars while transcribing.
+private struct VerticalTranscribingStrip: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.09)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate * 4.5
+            VStack(spacing: 3.5) {
+                ForEach(0..<7, id: \.self) { i in
+                    let phase = Motion.reduce ? 0.5 : (0.5 + 0.5 * sin(t - Double(i) * 0.7))
+                    let w = 4.5 + 10.0 * CGFloat(phase)
+                    Capsule()
+                        .fill(Palette.amber.opacity(0.45 + 0.50 * phase))
+                        .frame(width: w, height: 2.4)
+                }
             }
         }
-        .frame(height: 24)
-        .animation(.easeOut(duration: 0.08), value: levels)
+    }
+}
+
+// MARK: - Idle Drawer (on hover only)
+
+private struct IdleDrawerContent: View {
+    @ObservedObject var model: DictationController
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Button(action: model.toggle) {
+                ZStack {
+                    Circle()
+                        .fill(Palette.amber.opacity(0.14))
+                        .overlay(Circle().stroke(Palette.amber.opacity(0.32), lineWidth: 1))
+                        .frame(width: 42, height: 42)
+
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [Palette.amberBright, Palette.amber, Palette.amberDeep],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 34, height: 34)
+                        .shadow(color: Palette.amber.opacity(0.35), radius: 6)
+
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Palette.surface)
+                }
+            }
+            .buttonStyle(.plain)
+            .help("Dictate (\(model.settings.hotKey.label))")
+
+            Button(action: model.openSettings) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Palette.textSecondary)
+                        .frame(width: 28, height: 24)
+                        .contentShape(Rectangle())
+
+                    if model.needsStatusRow {
+                        Circle()
+                            .fill(Palette.amber)
+                            .frame(width: 5, height: 5)
+                            .offset(x: -4, y: 2)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help("Settings")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

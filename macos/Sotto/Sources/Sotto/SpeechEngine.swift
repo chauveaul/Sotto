@@ -2,9 +2,9 @@ import CSottoSherpa
 import Foundation
 import SottoCore
 
-/// Offline speech recognition with sherpa-onnx, the same engine and bundled
-/// model (Moonshine v2 Tiny EN) as the Android app.
-final class SpeechEngine {
+/// Offline speech recognition with sherpa-onnx supporting both bundled Moonshine v2
+/// and imported Moonshine Base / NVIDIA Parakeet TDT v2 & v3 models, plus Silero VAD.
+final class SpeechEngine: @unchecked Sendable {
     enum EngineError: LocalizedError {
         case modelMissing(String)
         case loadFailed(String)
@@ -17,68 +17,104 @@ final class SpeechEngine {
         }
     }
 
-    static let bundledModelName = "sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27"
-    static let vadModelName = "silero_vad_v5.onnx"
+    static let bundledModelName = SottoSettings.bundledMoonshineDirName
+    static let vadModelName = SottoSettings.bundledVadFileName
 
+    let loadedModelId: String
+    let modelKind: AsrModelKind
+    let vadModelPath: String
     private let recognizer: OpaquePointer
-    private let vadModelPath: String
     private let queue = DispatchQueue(label: "dev.chauveau.sotto.asr", qos: .userInitiated)
-    private let cleanup = FastCleanupEngine()
 
     var version: String { String(cString: sotto_sherpa_version()) }
 
-    init() throws {
-        guard let models = Self.modelsDirectory() else {
+    init(model: InstalledAsrModel = SottoSettings.bundledMoonshineModel) throws {
+        guard let bundledDir = Self.bundledModelsDirectory() else {
             throw EngineError.modelMissing("models folder (run scripts/fetch-macos-deps.sh)")
         }
-        let modelDir = models.appendingPathComponent(Self.bundledModelName).path
-        let vad = models.appendingPathComponent(Self.vadModelName).path
-        guard FileManager.default.fileExists(atPath: modelDir) else { throw EngineError.modelMissing(Self.bundledModelName) }
-        guard FileManager.default.fileExists(atPath: vad) else { throw EngineError.modelMissing(Self.vadModelName) }
-
-        let threads = Int32(min(max(ProcessInfo.processInfo.activeProcessorCount, 2), 4))
-        guard let rec = sotto_recognizer_create(SOTTO_MODEL_MOONSHINE_V2, modelDir, threads) else {
-            throw EngineError.loadFailed("the speech model")
+        let vad = bundledDir.appendingPathComponent(Self.vadModelName).path
+        guard FileManager.default.fileExists(atPath: vad) else {
+            throw EngineError.modelMissing(Self.vadModelName)
         }
-        recognizer = rec
-        vadModelPath = vad
+
+        let modelDir: String
+        if model.isBundled {
+            modelDir = bundledDir.appendingPathComponent(model.path).path
+        } else {
+            modelDir = model.path
+        }
+        guard FileManager.default.fileExists(atPath: modelDir) else {
+            throw EngineError.modelMissing(model.displayName)
+        }
+
+        let cKind: SottoModelKind = (model.kind == .parakeetTdt) ? SOTTO_MODEL_PARAKEET_TDT : SOTTO_MODEL_MOONSHINE_V2
+        let threads = Int32(min(max(ProcessInfo.processInfo.activeProcessorCount, 2), 4))
+        guard let rec = sotto_recognizer_create(cKind, modelDir, threads) else {
+            throw EngineError.loadFailed(model.displayName)
+        }
+        self.loadedModelId = model.id
+        self.modelKind = model.kind
+        self.recognizer = rec
+        self.vadModelPath = vad
     }
 
     deinit { sotto_recognizer_destroy(recognizer) }
 
-    /// Trims silence with Silero VAD, transcribes in ASR-sized chunks and runs
-    /// the fast cleanup. Calls back on the main queue.
-    func transcribe(
-        _ samples: [Float],
-        options: FastCleanupOptions,
-        context: DictationContext,
-        completion: @escaping @MainActor (String) -> Void
-    ) {
-        queue.async { [self] in
-            let chunks = speechChunks(samples).map(AudioChunking.normalizeQuietSpeech)
-            var parts: [String] = []
-            for chunk in chunks where !chunk.isEmpty {
-                let text: String? = chunk.withUnsafeBufferPointer { buf in
+    /// Fast single-pass preview decode for live transcription while speaking.
+    /// Runs on the same serial ASR queue so it never overlaps with final decoding.
+    func transcribePreview(_ samples: [Float]) async -> String {
+        guard samples.count >= AudioChunking.sampleRate / 3 else { return "" }
+        return await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let normalized = AudioChunking.normalizeQuietSpeech(samples)
+                let padded = AudioChunking.packSegmentsIntoChunks([normalized]).first ?? normalized
+                let text: String = padded.withUnsafeBufferPointer { buf in
                     guard let base = buf.baseAddress,
-                        let cstr = sotto_recognizer_transcribe(recognizer, base, Int32(buf.count), Int32(AudioChunking.sampleRate))
-                    else { return nil }
+                        let cstr = sotto_recognizer_transcribe(
+                            recognizer, base, Int32(buf.count), Int32(AudioChunking.sampleRate))
+                    else { return "" }
                     defer { sotto_string_free(cstr) }
-                    return String(cString: cstr)
+                    return String(cString: cstr).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
-                if let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { parts.append(t) }
+                continuation.resume(returning: text)
             }
-            let raw = parts.joined(separator: " ")
-            let cleaned = cleanup.clean(raw, options: options, context: context)
-            Task { @MainActor in completion(cleaned) }
         }
     }
 
-    /// The speech segments Silero finds, packed into chunks; the raw recording
-    /// when less than 200 ms of speech was detected (as on Android).
-    private func speechChunks(_ samples: [Float]) -> [[Float]] {
+    /// Trims silence with Silero VAD and decodes speech chunks into a raw transcript.
+    func transcribeRaw(_ samples: [Float], minSilenceSeconds: Float = 1.1) async -> String {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let chunks = speechChunks(samples, minSilenceSeconds: minSilenceSeconds)
+                    .map(AudioChunking.normalizeQuietSpeech)
+                var parts: [String] = []
+                for chunk in chunks where !chunk.isEmpty {
+                    let text: String? = chunk.withUnsafeBufferPointer { buf in
+                        guard let base = buf.baseAddress,
+                            let cstr = sotto_recognizer_transcribe(
+                                recognizer, base, Int32(buf.count), Int32(AudioChunking.sampleRate))
+                        else { return nil }
+                        defer { sotto_string_free(cstr) }
+                        return String(cString: cstr)
+                    }
+                    if let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                        parts.append(t)
+                    }
+                }
+                continuation.resume(returning: parts.joined(separator: " "))
+            }
+        }
+    }
+
+    /// Creates a real-time Silero VAD session for hands-free auto-stop on silence.
+    func makeLiveVadMonitor(minSilenceSeconds: Float, onAutoStop: @escaping @MainActor () -> Void) -> LiveVadMonitor? {
+        LiveVadMonitor(vadModelPath: vadModelPath, minSilenceSeconds: minSilenceSeconds, onAutoStop: onAutoStop)
+    }
+
+    private func speechChunks(_ samples: [Float], minSilenceSeconds: Float) -> [[Float]] {
         if samples.isEmpty { return [] }
         var segments: [[Float]] = []
-        if let vad = sotto_vad_create(vadModelPath, 1.1) {
+        if let vad = sotto_vad_create(vadModelPath, minSilenceSeconds) {
             defer { sotto_vad_destroy(vad) }
             samples.withUnsafeBufferPointer { buf in
                 _ = sotto_vad_accept(vad, buf.baseAddress, Int32(buf.count))
@@ -98,9 +134,8 @@ final class SpeechEngine {
         return AudioChunking.packSegmentsIntoChunks([samples])
     }
 
-    /// SOTTO_MODELS_DIR, or Sotto.app/Contents/Resources/models, or (debug
-    /// builds only) the fetched Vendor/models when running with `swift run`.
-    static func modelsDirectory() -> URL? {
+    /// SOTTO_MODELS_DIR, or Sotto.app/Contents/Resources/models, or (debug builds) Vendor/models.
+    static func bundledModelsDirectory() -> URL? {
         let fm = FileManager.default
         var candidates: [URL] = []
         if let env = ProcessInfo.processInfo.environment["SOTTO_MODELS_DIR"] {
@@ -115,5 +150,48 @@ final class SpeechEngine {
             candidates.append(packageDir.appendingPathComponent("Vendor/models"))
         #endif
         return candidates.first { fm.fileExists(atPath: $0.appendingPathComponent(vadModelName).path) }
+    }
+}
+
+/// Feeds live 16 kHz audio chunks into Silero VAD during recording and triggers
+/// auto-stop once speech has occurred and then paused for `minSilenceSeconds`.
+final class LiveVadMonitor: @unchecked Sendable {
+    private let vad: OpaquePointer
+    private let queue = DispatchQueue(label: "dev.chauveau.sotto.livevad", qos: .userInitiated)
+    private let onAutoStop: @MainActor () -> Void
+    private var sawSpeech = false
+    private var stopped = false
+
+    init?(vadModelPath: String, minSilenceSeconds: Float, onAutoStop: @escaping @MainActor () -> Void) {
+        guard let v = sotto_vad_create(vadModelPath, max(0.5, minSilenceSeconds)) else { return nil }
+        self.vad = v
+        self.onAutoStop = onAutoStop
+    }
+
+    deinit {
+        sotto_vad_destroy(vad)
+    }
+
+    func feed(_ samples: [Float]) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, !samples.isEmpty else { return }
+            let detected = samples.withUnsafeBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return 0 }
+                return sotto_vad_accept(self.vad, base, Int32(buf.count))
+            }
+            if detected != 0 {
+                self.sawSpeech = true
+            }
+            if self.sawSpeech && sotto_vad_has_segment(self.vad) != 0 {
+                self.stopped = true
+                Task { @MainActor in self.onAutoStop() }
+            }
+        }
+    }
+
+    func cancel() {
+        queue.async { [weak self] in
+            self?.stopped = true
+        }
     }
 }

@@ -26,26 +26,28 @@ jobs:
         uses: actions/cache@v4
         with:
           path: macos/Sotto/Vendor
-          key: sotto-macos-deps-${{ hashFiles('scripts/fetch-macos-deps.sh') }}
+          key: sotto-macos-deps-${{ hashFiles('scripts/fetch-macos-deps.sh', 'macos/Sotto/Native/**') }}
 
-      - name: Fetch pinned dependencies
+      - name: Fetch pinned dependencies & build libsotto_llama.dylib
         run: ./scripts/fetch-macos-deps.sh
 
       - name: Unit tests
         working-directory: macos/Sotto
         run: swift test
 
-      - name: Build Sotto.app (universal, ad-hoc signed)
-        run: macos/Sotto/build-app.sh
+      - name: Build Sotto.app + DMG (universal, ad-hoc signed)
+        run: macos/Sotto/build-app.sh --dmg
 
       - name: Check the bundle
         working-directory: macos/Sotto/build
         run: |
           /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" Sotto.app/Contents/Info.plist
           lipo -archs Sotto.app/Contents/MacOS/Sotto
+          lipo -archs Sotto.app/Contents/Frameworks/libsherpa-onnx-c-api.dylib
+          lipo -archs Sotto.app/Contents/Frameworks/libsotto_llama.dylib
           otool -L Sotto.app/Contents/MacOS/Sotto
           otool -l Sotto.app/Contents/MacOS/Sotto | grep -A2 LC_RPATH
-          codesign --verify --strict --verbose Sotto.app
+          codesign --verify --deep --strict --verbose Sotto.app
 
       - name: Launch smoke test (libraries load, model loads, app stays up)
         working-directory: macos/Sotto/build
@@ -64,8 +66,10 @@ jobs:
         working-directory: macos/Sotto/build
         run: ditto -c -k --keepParent Sotto.app Sotto-macos-universal.zip
 
-      - name: Upload artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Sotto-macos-universal
-          path: macos/Sotto/build/Sotto-macos-universal.zip
+          path: |
+            macos/Sotto/build/Sotto-macos-universal.zip
+            macos/Sotto/build/Sotto-*-macos-universal.dmg

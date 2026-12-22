@@ -77,4 +77,17 @@ public enum AudioChunking {
         let gain = min(0.85 / peak, 8.0)
         return samples.map { min(max($0 * gain, -0.98), 0.98) }
     }
+
+    /// Peak absolute amplitude of a sample buffer (used for muted-mic detection).
+    public static func peakAmplitude(_ samples: [Float]) -> Float {
+        var peak: Float = 0
+        for s in samples {
+            let a = abs(s)
+            if a > peak { peak = a }
+        }
+        return peak
+    }
+
+    /// True when the signal is effectively digital silence (e.g. hardware muted mic).
+    public static let silentMicPeakThreshold: Float = 0.0015
 }

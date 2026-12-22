@@ -13,12 +13,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         controller?.shutdown()
     }
+
+    /// Supports Finder "Open With Sotto" or dropping an audio file onto Sotto.app.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first else { return }
+        controller?.transcribeAudioFile(url: first)
+    }
 }
 
 // Top-level code in main.swift runs on the main thread.
 MainActor.assumeIsolated {
     let app = NSApplication.shared
-    // No Dock icon or menu bar: Sotto lives in the notch, like VibeNotch.
+    // No Dock icon: Sotto lives in the notch and/or menu bar.
     app.setActivationPolicy(.accessory)
     let delegate = AppDelegate()
     app.delegate = delegate

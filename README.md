@@ -84,9 +84,9 @@ Sotto collects no data and cannot access the internet. There is no telemetry, an
 - **No dictation history.** Past transcripts are never stored.
 - **Everything stays on-device.** Settings, dictionary, snippets, tone rules, and imported models stay in private app storage and are excluded from cloud backups.
 
-## macOS (preview)
+## macOS
 
-A notch dictation app for macOS 14+ is in [`macos/Sotto`](./macos/Sotto). It is built from source for now; see its README.
+A full macOS 14+ universal (`arm64` + `x86_64`) right-edge & menu bar dictation app is in [`macos/Sotto`](./macos/Sotto), featuring toggle / hold-to-talk / hands-free VAD auto-stop, Settings UI, Parakeet TDT & local Metal `llama.cpp` Smart LLM upgrades, Select-to-Rewrite, offline audio file transcription, and Android-compatible JSON vocabulary backups. See [`macos/Sotto/README.md`](./macos/Sotto/README.md) for build and signing details.
 
 ## License
 

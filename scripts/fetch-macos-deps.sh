@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Fetches what the macOS app needs into macos/Sotto/Vendor:
+# Fetches and builds what the macOS app needs into macos/Sotto/Vendor:
 #   - sherpa-onnx's universal (arm64 + x86_64) shared libraries and C header
 #   - the Silero VAD v5 model
 #   - the bundled Moonshine v2 Tiny EN speech model
+#   - libsotto_llama.dylib (universal arm64 + x86_64) from third_party/llama.cpp
 # Same pinned versions as scripts/fetch-deps.sh for Android.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR="$ROOT/macos/Sotto/Vendor"
+ANDROID_MODELS="$ROOT/app/src/main/assets/models"
 
 SHERPA_VERSION="2.0.3"
 SHERPA_BASE="https://github.com/k2-fsa/sherpa-onnx/releases/download"
@@ -30,15 +32,51 @@ if [ ! -f "$VENDOR/sherpa-onnx/lib/libsherpa-onnx-c-api.dylib" ] || [ "$(cat "$V
 fi
 
 if [ ! -f "$VENDOR/models/silero_vad_v5.onnx" ]; then
-  echo "Downloading silero_vad_v5.onnx..."
-  curl -fL "${SHERPA_BASE}/asr-models/silero_vad_v5.onnx" -o "$VENDOR/models/silero_vad_v5.onnx"
+  if [ -f "$ANDROID_MODELS/silero_vad_v5.onnx" ]; then
+    echo "Copying silero_vad_v5.onnx from Android assets..."
+    cp "$ANDROID_MODELS/silero_vad_v5.onnx" "$VENDOR/models/silero_vad_v5.onnx"
+  else
+    echo "Downloading silero_vad_v5.onnx..."
+    curl -fL "${SHERPA_BASE}/asr-models/silero_vad_v5.onnx" -o "$VENDOR/models/silero_vad_v5.onnx"
+  fi
 fi
 
 if [ ! -d "$VENDOR/models/${MOONSHINE}" ]; then
-  echo "Downloading ${MOONSHINE}..."
-  curl -fL "${SHERPA_BASE}/asr-models/${MOONSHINE}.tar.bz2" -o "$tmp/moonshine.tar.bz2"
-  tar -xjf "$tmp/moonshine.tar.bz2" -C "$VENDOR/models"
-  rm -rf "$VENDOR/models/${MOONSHINE}/test_wavs"
+  if [ -d "$ANDROID_MODELS/${MOONSHINE}" ]; then
+    echo "Copying ${MOONSHINE} from Android assets..."
+    cp -R "$ANDROID_MODELS/${MOONSHINE}" "$VENDOR/models/${MOONSHINE}"
+    rm -rf "$VENDOR/models/${MOONSHINE}/test_wavs"
+  else
+    echo "Downloading ${MOONSHINE}..."
+    curl -fL "${SHERPA_BASE}/asr-models/${MOONSHINE}.tar.bz2" -o "$tmp/moonshine.tar.bz2"
+    tar -xjf "$tmp/moonshine.tar.bz2" -C "$VENDOR/models"
+    rm -rf "$VENDOR/models/${MOONSHINE}/test_wavs"
+  fi
+fi
+
+if [ "${SOTTO_SKIP_LLAMA:-0}" != "1" ]; then
+  if [ ! -d "$ROOT/third_party/llama.cpp" ]; then
+    echo "Cloning llama.cpp..."
+    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$ROOT/third_party/llama.cpp"
+  fi
+
+  LLAMA_LIB="$VENDOR/llama/lib/libsotto_llama.dylib"
+  if [ ! -f "$LLAMA_LIB" ]; then
+    if command -v cmake >/dev/null 2>&1; then
+      echo "Building universal libsotto_llama.dylib (arm64 + x86_64)..."
+      LLAMA_BUILD="$tmp/llama-build"
+      cmake -S "$ROOT/macos/Sotto/Native" -B "$LLAMA_BUILD" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+      cmake --build "$LLAMA_BUILD" --target sotto_llama --parallel "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+      mkdir -p "$VENDOR/llama/lib"
+      cp "$LLAMA_BUILD/libsotto_llama.dylib" "$LLAMA_LIB"
+      install_name_tool -id "@rpath/libsotto_llama.dylib" "$LLAMA_LIB"
+    else
+      echo "Warning: cmake not found; skipping libsotto_llama.dylib (Smart LLM will be disabled)." >&2
+    fi
+  fi
 fi
 
 echo "macOS dependencies ready in $VENDOR"

@@ -5,10 +5,47 @@ import Foundation
 
 public enum StyleTone: String, Codable, CaseIterable, Sendable {
     case natural, casual, formal
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).lowercased()
+        guard let value = StyleTone(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown StyleTone: \(raw)")
+        }
+        self = value
+    }
+
+    public var displayName: String {
+        switch self {
+        case .natural: return "Natural"
+        case .casual: return "Casual"
+        case .formal: return "Formal"
+        }
+    }
+
+    /// Uppercase form matching Android's Kotlin enum serialization.
+    public var androidWireValue: String { rawValue.uppercased() }
 }
 
 public enum CapitalizationMode: String, Codable, CaseIterable, Sendable {
     case auto, lowercase, preserve
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).lowercased()
+        guard let value = CapitalizationMode(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown CapitalizationMode: \(raw)")
+        }
+        self = value
+    }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .lowercase: return "lowercase"
+        case .preserve: return "Preserve"
+        }
+    }
 }
 
 public struct DictionaryEntry: Codable, Equatable, Sendable {

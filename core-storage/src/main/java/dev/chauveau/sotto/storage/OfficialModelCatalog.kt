@@ -57,11 +57,11 @@ object OfficialModelCatalog {
             displayName = "NVIDIA Parakeet TDT 0.6B v3",
             badge = "25 Languages",
             summary = "Multilingual 600M ASR supporting English, French, German, Spanish, Italian, and 20 more.",
-            sizeLabel = "464 MB",
+            sizeLabel = "466 MB",
             publisher = "k2-fsa / sherpa-onnx · GitHub Releases",
             fileName = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
             downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
-            sha256 = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
+            sha256 = "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1",
         ),
     )
 

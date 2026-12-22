@@ -41,14 +41,19 @@ public struct FastCleanupEngine: Sendable {
             text = text.replacing(pattern, literal: snippet.expansion)
         }
 
-        // 4. Filler stripping (keeps legitimate uses like "I like it").
+        // 4. Hesitation stripping before self-corrections so "um actually..." still matches.
         if options.removeFillers && !context.isPasswordField {
-            text = stripFillers(text)
+            text = text.replacing(Self.hesitation, template: " ")
         }
 
-        // 5. Simple self-correction markers.
+        // 5. Self-corrections (before leading-filler removal so "Actually, not X, Y" stays intact).
         if !context.isPasswordField {
             text = resolveSimpleSelfCorrections(text)
+        }
+
+        // 6. Remaining conversational fillers (keeps legitimate uses like "I like it").
+        if options.removeFillers && !context.isPasswordField {
+            text = stripFillers(text)
         }
 
         // 6. Personal dictionary (longest spoken phrase first).
@@ -81,6 +86,8 @@ public struct FastCleanupEngine: Sendable {
 
     func resolveSimpleSelfCorrections(_ input: String) -> String {
         var text = input
+        // Retroactive corrections like "what about fellow? Actually say filler, not fellow."
+        text = applyRetroactiveCorrections(text)
         // "<token>[,] actually wait[,] make it <replacement>" -> "<replacement>"
         text = text.replacing(Self.makeItCorrection, template: "$1")
         // "scratch that" / "never mind" drops the preceding clause.
@@ -89,6 +96,92 @@ public struct FastCleanupEngine: Sendable {
             if !rest.isEmpty { text = rest }
         }
         return text
+    }
+
+    /// Resolves natural retroactive word/phrase corrections:
+    /// - "what about fellow? Actually say filler, not fellow." -> "what about filler?"
+    /// - "what about fellow? Actually, not fellow, filler." -> "what about filler?"
+    /// - "what about fellow? Change fellow to filler." -> "what about filler?"
+    func applyRetroactiveCorrections(_ input: String) -> String {
+        var text = input
+        for _ in 0..<4 {
+            guard let corr = Self.findRetroactiveCorrection(in: text) else { break }
+            let nsText = text as NSString
+            let prefix = nsText.substring(to: corr.clauseRange.location)
+            let suffix = nsText.substring(from: corr.clauseRange.location + corr.clauseRange.length)
+            guard let updatedPrefix = Self.replaceLastOccurrence(
+                of: corr.target,
+                with: corr.replacement,
+                in: prefix
+            ) else {
+                break
+            }
+            text = (updatedPrefix + suffix).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
+    struct RetroactiveCorrection: Equatable {
+        let clauseRange: NSRange
+        let target: String
+        let replacement: String
+    }
+
+    static func findRetroactiveCorrection(in text: String) -> RetroactiveCorrection? {
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+
+        // 1. "... [actually|wait|no|sorry|i mean|i meant] [say|use|write|put|make it|it's] <replacement>, not <target>"
+        if let m = sayXNotYCorrection.firstMatch(in: text, range: fullRange), m.numberOfRanges >= 3 {
+            let repl = cleanCorrectionTerm(nsText.substring(with: m.range(at: 1)))
+            let target = cleanCorrectionTerm(nsText.substring(with: m.range(at: 2)))
+            if !repl.isEmpty && !target.isEmpty {
+                return RetroactiveCorrection(clauseRange: m.range, target: target, replacement: repl)
+            }
+        }
+
+        // 2. "... [actually|wait|no|sorry|i mean|i meant] not <target>, [say|use|write|put|make it] <replacement>"
+        if let m = notYButXCorrection.firstMatch(in: text, range: fullRange), m.numberOfRanges >= 3 {
+            let target = cleanCorrectionTerm(nsText.substring(with: m.range(at: 1)))
+            let repl = cleanCorrectionTerm(nsText.substring(with: m.range(at: 2)))
+            if !repl.isEmpty && !target.isEmpty {
+                return RetroactiveCorrection(clauseRange: m.range, target: target, replacement: repl)
+            }
+        }
+
+        // 3. "... [actually|wait|sorry] (change|replace) <target> (to|with) <replacement>"
+        if let m = changeYToXCorrection.firstMatch(in: text, range: fullRange), m.numberOfRanges >= 3 {
+            let target = cleanCorrectionTerm(nsText.substring(with: m.range(at: 1)))
+            let repl = cleanCorrectionTerm(nsText.substring(with: m.range(at: 2)))
+            if !repl.isEmpty && !target.isEmpty {
+                return RetroactiveCorrection(clauseRange: m.range, target: target, replacement: repl)
+            }
+        }
+
+        return nil
+    }
+
+    private static func cleanCorrectionTerm(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'.,!?;:"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func replaceLastOccurrence(of target: String, with replacement: String, in text: String) -> String? {
+        let escaped = NSRegularExpression.escapedPattern(for: target)
+        let regex = NSRegularExpression("\\b\(escaped)\\b", ignoreCase: true)
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        guard let last = matches.last else { return nil }
+        let original = nsText.substring(with: last.range)
+        var finalReplacement = replacement
+        if let origFirst = original.first, origFirst.isUppercase,
+            let replFirst = replacement.first, replFirst.isLowercase,
+            replacement == replacement.lowercased()
+        {
+            finalReplacement = replFirst.uppercased() + replacement.dropFirst()
+        }
+        return nsText.replacingCharacters(in: last.range, with: finalReplacement)
     }
 
     func applySpokenPunctuation(_ input: String) -> String {
@@ -226,11 +319,21 @@ public struct FastCleanupEngine: Sendable {
     static let hesitation = NSRegularExpression(
         "(?:^|(?<=\\s))(?:u+m+|u+h+|e+r+m*|h+m+m*)(?:[,.]?)(?=\\s|$)", ignoreCase: true)
     static let leadingFiller = NSRegularExpression(
-        "(^|[.!?]\\s+)(?:(?:so|well|basically|actually|you know|i mean),\\s+)+", ignoreCase: true)
+        "(^|[.!?]\\s+)(?:(?:so|well|yeah|okay|ok|alright|right|basically|actually|you know|i mean|like),\\s+)+",
+        ignoreCase: true)
     static let parentheticalLike = NSRegularExpression(",\\s+like,\\s+", ignoreCase: true)
     static let repeatedWord = NSRegularExpression("\\b(\\w+)\\s+\\1\\b", ignoreCase: true)
     static let makeItCorrection = NSRegularExpression(
-        "\\b\\S+(?:,?\\s+(?:actually|wait|no|sorry|i mean))+[,]?\\s+(?:make it|change that to|rather)\\s+(\\S+)",
+        "\\b\\S+(?:,?\\s+(?:actually|wait|no|sorry|i mean|i meant))+[,]?\\s+(?:make it|change that to|rather)\\s+(\\S+)",
+        ignoreCase: true)
+    static let sayXNotYCorrection = NSRegularExpression(
+        "(?:\\s+)(?:(?:actually|wait|no|sorry|i mean|i meant)[,]?\\s+)*(?:(?:say|use|write|put|make it|it's|its|i meant|i mean)\\s+)+([^.,!?\\n]{1,40}?)\\s*,?\\s*not\\s+([^.,!?\\n]{1,40}?)(?:[.!?]|(?=[.!?])|$)",
+        ignoreCase: true)
+    static let notYButXCorrection = NSRegularExpression(
+        "(?:\\s+)(?:(?:actually|wait|no|sorry|i mean|i meant)[,]?\\s+)+not\\s+([^.,!?\\n]{1,40}?)\\s*,\\s*(?:(?:but|say|use|write|put|make it)\\s+)?([^.,!?\\n]{1,40}?)(?:[.!?]|(?=[.!?])|$)",
+        ignoreCase: true)
+    static let changeYToXCorrection = NSRegularExpression(
+        "(?:\\s+)(?:(?:actually|wait|no|sorry)[,]?\\s+)*(?:change|replace)\\s+([^.,!?\\n]{1,40}?)\\s+(?:to|with)\\s+([^.,!?\\n]{1,40}?)(?:[.!?]|(?=[.!?])|$)",
         ignoreCase: true)
     static let scratchThat = NSRegularExpression("\\b(?:scratch that|never mind|nevermind)\\b", ignoreCase: true)
     static let newParagraph = NSRegularExpression("\\bnew paragraph\\b", ignoreCase: true)

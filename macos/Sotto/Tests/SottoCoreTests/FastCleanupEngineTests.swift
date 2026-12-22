@@ -25,6 +25,25 @@ final class FastCleanupEngineTests: XCTestCase {
         XCTAssertEqual(engine.clean("tell him Tuesday scratch that tell him Wednesday"), "Tell him Wednesday")
     }
 
+    func testResolvesRetroactiveWisprStyleCorrectionsAndLeadingFillers() {
+        XCTAssertEqual(
+            engine.clean("So, yeah, what about fellow? Actually say filler, not fellow."),
+            "What about filler?"
+        )
+        XCTAssertEqual(
+            engine.clean("What about fellow? Actually, not fellow, filler."),
+            "What about filler?"
+        )
+        XCTAssertEqual(
+            engine.clean("Let's deploy on Tuesday. Actually change Tuesday to Thursday."),
+            "Let's deploy on Thursday."
+        )
+        XCTAssertEqual(
+            engine.clean("Send it to John. I meant Jon, not John."),
+            "Send it to Jon."
+        )
+    }
+
     func testAppliesPersonalDictionaryLongestFirst() {
         let out = engine.clean(
             "pushing vibe rpc to graphene os",

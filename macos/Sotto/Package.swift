@@ -11,12 +11,13 @@ import PackageDescription
 // Absolute paths because the linker does not run from the package directory.
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 let sherpaLib = "\(packageDir)/Vendor/sherpa-onnx/lib"
+let llamaLib = "\(packageDir)/Vendor/llama/lib"
 
 let package = Package(
     name: "Sotto",
     platforms: [.macOS(.v14)],
     targets: [
-        // The app: notch panel, hotkey, microphone, recognizer and text insertion.
+        // The app: notch panel, menu bar, settings, hotkey, microphone, recognizer, LLM and text insertion.
         .executableTarget(
             name: "Sotto",
             dependencies: ["SottoCore", "CSottoSherpa"],
@@ -27,6 +28,7 @@ let package = Package(
                 .unsafeFlags([
                     "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                     "-Xlinker", "-rpath", "-Xlinker", sherpaLib,
+                    "-Xlinker", "-rpath", "-Xlinker", llamaLib,
                 ])
             ]
         ),

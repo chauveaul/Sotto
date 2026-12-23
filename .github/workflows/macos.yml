@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - "macos/**"
+      - "shared/**"
       - "scripts/fetch-macos-deps.sh"
       - ".github/workflows/macos.yml"
   pull_request:
     paths:
       - "macos/**"
+      - "shared/**"
       - "scripts/fetch-macos-deps.sh"
       - ".github/workflows/macos.yml"
   workflow_dispatch:
@@ -26,13 +28,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: macos/Sotto/Vendor
-          key: sotto-macos-deps-${{ hashFiles('scripts/fetch-macos-deps.sh', 'macos/Sotto/Native/**') }}
+          key: sotto-macos-deps-${{ hashFiles('scripts/fetch-macos-deps.sh', 'shared/Native/**') }}
 
       - name: Fetch pinned dependencies & build libsotto_llama.dylib
         run: ./scripts/fetch-macos-deps.sh
 
       - name: Unit tests
-        working-directory: macos/Sotto
+        working-directory: shared
         run: swift test
 
       - name: Build Sotto.app + DMG (universal, ad-hoc signed)

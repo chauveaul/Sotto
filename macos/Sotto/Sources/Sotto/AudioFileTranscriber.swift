@@ -17,10 +17,6 @@ enum AudioFileTranscriber {
         }
     }
 
-    static let supportedExtensions: Set<String> = [
-        "m4a", "mp3", "wav", "aac", "caf", "aiff", "aif", "flac", "ogg", "opus", "mp4", "mov",
-    ]
-
     static func decodeTo16kMono(_ url: URL) async throws -> [Float] {
         // Prefer AVAssetReader (handles compressed formats like .m4a/.mp3/.aac/.mp4 reliably).
         do {

@@ -15,3 +15,7 @@
 /libs/*.aar
 /app/src/main/assets/models/
 /third_party/llama.cpp/
+
+# nix build
+/result
+/result-*

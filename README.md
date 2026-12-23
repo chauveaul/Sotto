@@ -2,7 +2,7 @@
 
 <h1 align="center">Sotto</h1>
 
-<p align="center">Zero-network, fully local voice dictation for Android and GrapheneOS.</p>
+<p align="center">Zero-network, fully local voice dictation for Android and GrapheneOS, macOS and NixOS.</p>
 
 <p align="center">
   <a href="https://github.com/chauveaul/Sotto/releases"><img src="https://img.shields.io/github/v/release/chauveaul/Sotto" alt="Latest release"></a>
@@ -87,6 +87,16 @@ Sotto collects no data and cannot access the internet. There is no telemetry, an
 ## macOS
 
 A full macOS 14+ universal (`arm64` + `x86_64`) right-edge & menu bar dictation app is in [`macos/Sotto`](./macos/Sotto), featuring toggle / hold-to-talk / hands-free VAD auto-stop, Settings UI, Parakeet TDT & local Metal `llama.cpp` Smart LLM upgrades, Select-to-Rewrite, offline audio file transcription, and Android-compatible JSON vocabulary backups. See [`macos/Sotto/README.md`](./macos/Sotto/README.md) for build and signing details.
+
+## NixOS
+
+Sotto also runs on NixOS with niri or Hyprland (`x86_64` and `aarch64`), with the same features as the macOS app:
+
+```sh
+nix run github:chauveaul/Sotto
+```
+
+The flake has NixOS and Home Manager modules (`programs.sotto.enable = true;`) that start Sotto at login and cut it off from the network. See [`linux/Sotto/README.md`](./linux/Sotto/README.md).
 
 ## License
 

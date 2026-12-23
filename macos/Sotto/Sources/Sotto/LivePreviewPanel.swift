@@ -30,7 +30,7 @@ private final class LivePreviewOverlayPanel: NSPanel {
 /// (with mouse cursor fallback). Keeps a fixed panel frame with `sizingOptions = []`
 /// so text updates never resize or shift the window.
 @MainActor
-final class LivePreviewController {
+final class LivePreviewController: PreviewDisplaying {
     @MainActor
     final class ViewModel: ObservableObject {
         @Published var tokens: [LiveTranscriptToken] = []
@@ -103,9 +103,9 @@ final class LivePreviewController {
         Self.logger.notice("showListening source=\(anchorSource, privacy: .public) frame=\(Int(frame.origin.x)),\(Int(frame.origin.y)) \(Int(frame.width))x\(Int(frame.height))")
     }
 
-    func update(tokens: [LiveTranscriptToken], finalizing: Bool = false) {
+    func update(tokens: [LiveTranscriptToken], finalizing: Bool) {
         guard !tokens.isEmpty else { return }
-        viewModel.tokens = Self.tailTrimmed(tokens, maxChars: 210)
+        viewModel.tokens = LiveTranscriptDiffer.tail(of: tokens, maxCharacters: 210)
         viewModel.isFinalizing = finalizing
         viewModel.isVisible = true
         if !panel.isVisible {
@@ -120,39 +120,6 @@ final class LivePreviewController {
         viewModel.isFinalizing = false
         viewModel.tokens = []
         panel.orderOut(nil)
-    }
-
-    /// Keeps the preview bubble compact (trailing ~3 lines) during long dictations
-    /// while preserving full text for final delivery.
-    private static func tailTrimmed(_ tokens: [LiveTranscriptToken], maxChars: Int) -> [LiveTranscriptToken] {
-        let total = tokens.reduce(0) { $0 + $1.text.count + 1 }
-        guard total > maxChars else { return tokens }
-
-        var kept: [LiveTranscriptToken] = []
-        var budget = maxChars
-        for token in tokens.reversed() {
-            if token.text.count <= budget {
-                kept.append(token)
-                budget -= (token.text.count + 1)
-            } else if budget > 12 {
-                let words = token.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-                var tailWords: [String] = []
-                var used = 0
-                for w in words.reversed() {
-                    if used + w.count + 1 > budget { break }
-                    tailWords.append(w)
-                    used += w.count + 1
-                }
-                if !tailWords.isEmpty {
-                    let text = "… " + tailWords.reversed().joined(separator: " ")
-                    kept.append(LiveTranscriptToken(text, style: token.style))
-                }
-                break
-            } else {
-                break
-            }
-        }
-        return kept.reversed()
     }
 }
 

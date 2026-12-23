@@ -7,7 +7,7 @@ import SottoCore
 /// waveform levels and live chunks (for real-time Silero VAD auto-stop), warns on
 /// muted/silent microphones, handles hardware device switches cleanly, and stops
 /// gracefully at the 2-minute recording cap. Audio stays in RAM only.
-final class AudioRecorder {
+final class AudioRecorder: AudioCapturing {
     enum RecorderError: LocalizedError {
         case noInputDevice
         case unsupportedFormat
@@ -42,22 +42,14 @@ final class AudioRecorder {
     )!
     private var converter: AVAudioConverter?
     private let lock = NSLock()
-    private var samples: [Float] = []
-    private var meter = SpectrumMeter()
-    private var silentSamplesCount = 0
-    private var micSilentReported = false
-    private var maxDurationReported = false
+    private var capture = CaptureBuffer()
     private(set) var isRecording = false
 
     func start() throws {
         guard !isRecording else { return }
 
         lock.lock()
-        samples.removeAll(keepingCapacity: true)
-        meter.reset()
-        silentSamplesCount = 0
-        micSilentReported = false
-        maxDurationReported = false
+        capture.reset()
         lock.unlock()
 
         try startEngine(fresh: true)
@@ -68,7 +60,7 @@ final class AudioRecorder {
     func snapshotSamples() -> [Float] {
         lock.lock()
         defer { lock.unlock() }
-        return samples
+        return capture.samples
     }
 
     /// Stops recording and returns everything captured.
@@ -77,14 +69,8 @@ final class AudioRecorder {
         isRecording = false
         teardownEngine()
         lock.lock()
-        defer {
-            samples.removeAll()
-            silentSamplesCount = 0
-            micSilentReported = false
-            maxDurationReported = false
-            lock.unlock()
-        }
-        return samples
+        defer { lock.unlock() }
+        return capture.drain()
     }
 
     private func startEngine(fresh: Bool) throws {
@@ -182,47 +168,19 @@ final class AudioRecorder {
         guard status != .error, let channel = out.floatChannelData?[0], out.frameLength > 0 else { return }
         let chunk = Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
 
-        let peak = AudioChunking.peakAmplitude(chunk)
-        var silentStateChanged: Bool?
-        var hitMaxDuration = false
-
         lock.lock()
-        let remaining = AudioChunking.maxRecordingSamples - samples.count
-        if remaining > 0 {
-            let toAppend = chunk.count <= remaining ? chunk : Array(chunk.prefix(remaining))
-            samples.append(contentsOf: toAppend)
-            if samples.count >= AudioChunking.maxRecordingSamples, !maxDurationReported {
-                maxDurationReported = true
-                hitMaxDuration = true
-            }
-        }
-        let levels = meter.process(chunk)
-
-        if peak < AudioChunking.silentMicPeakThreshold {
-            silentSamplesCount += chunk.count
-            // 2.2 seconds of digital silence -> warn user mic may be muted.
-            if !micSilentReported, silentSamplesCount >= Int(Double(AudioChunking.sampleRate) * 2.2) {
-                micSilentReported = true
-                silentStateChanged = true
-            }
-        } else {
-            silentSamplesCount = 0
-            if micSilentReported {
-                micSilentReported = false
-                silentStateChanged = false
-            }
-        }
+        let update = capture.append(chunk)
         lock.unlock()
 
         onChunk?(chunk)
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.onLevels?(levels)
-            if let silent = silentStateChanged {
+            self.onLevels?(update.levels)
+            if let silent = update.micSilentChanged {
                 self.onMicSilentChanged?(silent)
             }
-            if hitMaxDuration {
+            if update.hitMaxDuration {
                 self.onMaxDurationReached?()
             }
         }

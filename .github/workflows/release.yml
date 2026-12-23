@@ -100,6 +100,9 @@ jobs:
   release-macos:
     runs-on: macos-15
     timeout-minutes: 30
+    env:
+      # `if` can't read secrets directly.
+      HAS_SIGNING_CERT: ${{ secrets.MACOS_CERT_BASE64 != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -108,17 +111,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: macos/Sotto/Vendor
-          key: sotto-macos-deps-${{ hashFiles('scripts/fetch-macos-deps.sh', 'macos/Sotto/Native/**') }}
+          key: sotto-macos-deps-${{ hashFiles('scripts/fetch-macos-deps.sh', 'shared/Native/**') }}
 
       - name: Fetch pinned dependencies & build libsotto_llama.dylib
         run: ./scripts/fetch-macos-deps.sh
 
       - name: Run macOS unit tests
-        working-directory: macos/Sotto
+        working-directory: shared
         run: swift test
 
       - name: Import Apple Developer ID certificate (when configured)
-        if: ${{ secrets.MACOS_CERT_BASE64 != '' }}
+        if: env.HAS_SIGNING_CERT == 'true'
         env:
           MACOS_CERT_BASE64: ${{ secrets.MACOS_CERT_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -142,11 +145,11 @@ jobs:
         run: |
           VERSION="${SOTTO_VERSION#v}"
           export SOTTO_VERSION="$VERSION"
-          FLAGS="--dmg"
+          FLAGS=(--dmg)
           if [ -n "${SOTTO_SIGN_IDENTITY:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
-            FLAGS="--dmg --notarize"
+            FLAGS=(--dmg --notarize)
           fi
-          macos/Sotto/build-app.sh $FLAGS
+          macos/Sotto/build-app.sh "${FLAGS[@]}"
 
       - name: Prepare macOS release artifacts
         run: |
@@ -162,8 +165,14 @@ jobs:
           name: release-artifacts-macos
           path: release-artifacts-macos
 
+  # Nothing to upload: Nix builds from the tag.
+  check-nixos:
+    uses: ./.github/workflows/nixos.yml
+    permissions:
+      contents: read
+
   publish:
-    needs: [release-android, release-macos]
+    needs: [release-android, release-macos, check-nixos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -195,6 +204,11 @@ jobs:
             - **Android 16 KB page alignment (`zipalign -c -P 16`):** Verified for Pixel / GrapheneOS.
             - **Android signing certificate SHA-256:** `3E:A2:5F:99:E3:6D:3A:DA:54:4A:3A:36:CF:48:13:DE:A1:4F:57:83:A2:97:B7:4F:BC:A6:1F:76:39:CE:C5:52`
             - **macOS universal binary:** `arm64 + x86_64` (macOS 14+), zero network access.
+            - **NixOS (`x86_64` and `aarch64`):** the systemd service is limited to Unix sockets, so it can't open a network connection.
+
+            ### NixOS
+            - Try it: `nix run github:chauveaul/Sotto/${{ github.ref_name }}`
+            - Install it with the flake's NixOS or Home Manager module: [instructions](https://github.com/chauveaul/Sotto/blob/${{ github.ref_name }}/linux/Sotto/README.md)
 
             ### Artifacts
             - **`sotto-${{ github.ref_name }}-arm64-v8a.apk`** — Android direct install / Obtainium / IzzyOnDroid

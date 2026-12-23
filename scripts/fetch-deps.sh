@@ -5,6 +5,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 SHERPA_VERSION="2.0.3"
+# Also in scripts/fetch-macos-deps.sh and nix/llama.nix. CI checks that they match.
+LLAMA_COMMIT="66f43d51f11f5e5300e3195a4e96add8fd359e2e"
 SHERPA_BASE="https://github.com/k2-fsa/sherpa-onnx/releases/download"
 
 mkdir -p libs app/src/main/assets/models third_party
@@ -31,8 +33,11 @@ if [ ! -d "app/src/main/assets/models/sherpa-onnx-moonshine-tiny-en-quantized-20
 fi
 
 if [ ! -d "third_party/llama.cpp" ]; then
-  echo "Cloning llama.cpp..."
-  git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+  echo "Fetching llama.cpp..."
+  # A single pinned commit. `git clone` can't check one out directly.
+  git init -q "third_party/llama.cpp"
+  git -C "third_party/llama.cpp" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_COMMIT"
+  git -C "third_party/llama.cpp" checkout -q FETCH_HEAD
 fi
 
 echo "All dependencies ready."

@@ -1,13 +1,14 @@
 // swift-tools-version:5.10
-// Sotto for macOS: private, fully local dictation that lives in the notch.
+// Sotto for macOS: private, fully local dictation that lives at the screen edge.
 //
 // Fetch the native libraries and the bundled model first:
 //   scripts/fetch-macos-deps.sh        (from the repository root)
-// then build the app with macos/Sotto/build-app.sh.
+// then build the app with macos/Sotto/build-app.sh. The logic shared with the
+// Linux app, and its tests, are in ../../shared.
 import Foundation
 import PackageDescription
 
-// The sherpa-onnx dylibs are fetched into Vendor/ by scripts/fetch-macos-deps.sh.
+// The dylibs are fetched into Vendor/ by scripts/fetch-macos-deps.sh.
 // Absolute paths because the linker does not run from the package directory.
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 let sherpaLib = "\(packageDir)/Vendor/sherpa-onnx/lib"
@@ -16,11 +17,15 @@ let llamaLib = "\(packageDir)/Vendor/llama/lib"
 let package = Package(
     name: "Sotto",
     platforms: [.macOS(.v14)],
+    dependencies: [.package(name: "SottoShared", path: "../../shared")],
     targets: [
-        // The app: notch panel, menu bar, settings, hotkey, microphone, recognizer, LLM and text insertion.
+        // The app: panel, menu bar, settings, hotkey, microphone and text insertion.
         .executableTarget(
             name: "Sotto",
-            dependencies: ["SottoCore", "CSottoSherpa"],
+            dependencies: [
+                .product(name: "SottoCore", package: "SottoShared"),
+                .product(name: "SottoEngine", package: "SottoShared"),
+            ],
             path: "Sources/Sotto",
             linkerSettings: [
                 // Inside Sotto.app the dylibs sit in Contents/Frameworks; for
@@ -31,29 +36,6 @@ let package = Package(
                     "-Xlinker", "-rpath", "-Xlinker", llamaLib,
                 ])
             ]
-        ),
-        // A thin C facade over the sherpa-onnx C API (recognizer + Silero VAD).
-        .target(
-            name: "CSottoSherpa",
-            path: "Sources/CSottoSherpa",
-            cSettings: [
-                .headerSearchPath("../../Vendor/sherpa-onnx/include")
-            ],
-            linkerSettings: [
-                .linkedLibrary("sherpa-onnx-c-api"),
-                .unsafeFlags(["-L", sherpaLib]),
-            ]
-        ),
-        // Pure logic with no AppKit, shared shape with the Android app:
-        // transcript cleanup, chunking and the waveform meter.
-        .target(
-            name: "SottoCore",
-            path: "Sources/SottoCore"
-        ),
-        .testTarget(
-            name: "SottoCoreTests",
-            dependencies: ["SottoCore"],
-            path: "Tests/SottoCoreTests"
-        ),
+        )
     ]
 )

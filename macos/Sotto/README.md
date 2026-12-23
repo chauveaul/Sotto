@@ -19,8 +19,8 @@ Requires **macOS 14+**, **Xcode 15.3+** (Swift 5.10+), and **CMake** (optional, 
 
 ```sh
 scripts/fetch-macos-deps.sh                # sherpa-onnx 2.0.3, Silero VAD, Moonshine v2 Tiny EN, libsotto_llama.dylib
+(cd shared && swift test)                  # tests for the logic shared with the Linux app
 cd macos/Sotto
-swift test                                 # SottoCore cleanup, catalog, backup, audio & waveform tests
 ./build-app.sh --self-sign --install       # creates a local signing cert once, builds universal Sotto.app & installs to ~/Applications
 open ~/Applications/Sotto.app
 ```

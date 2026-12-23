@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Sotto
+GenericName=Voice Dictation
+Comment=Private dictation into any app, fully on this computer
+Exec=sotto %f
+Icon=dev.chauveau.sotto
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=dictation;speech;voice;transcribe;microphone;
+MimeType=audio/mp4;audio/x-m4a;audio/mpeg;audio/x-wav;audio/wav;audio/vnd.wave;audio/aac;audio/x-caf;audio/x-aiff;audio/aiff;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/x-opus+ogg;audio/opus;video/mp4;video/quicktime;
+StartupNotify=false
+Actions=settings;
+
+[Desktop Action settings]
+Name=Settings
+Exec=sotto settings

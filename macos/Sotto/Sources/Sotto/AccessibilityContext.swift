@@ -2,16 +2,6 @@ import AppKit
 import ApplicationServices
 import SottoCore
 
-struct FocusedTextSnapshot {
-    let appBundleId: String?
-    let appName: String?
-    let isPasswordField: Bool
-    let textBeforeCursor: String
-    let selectedText: String
-    /// Text caret bounds in AppKit screen coordinates (bottom-left origin), when exposed by AX.
-    let caretScreenRect: CGRect?
-}
-
 /// Inspects the frontmost application and focused Accessibility element so Sotto
 /// can apply per-app tone rules, password-field protection, mid-sentence spacing/
 /// capitalization, and Select-to-Rewrite.

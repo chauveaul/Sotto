@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import SottoCore
+import SottoEngine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -499,15 +500,7 @@ private struct VocabularySettingsTab: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let raw = try String(contentsOf: url, encoding: .utf8)
-            let decoded = try VocabularyBackupCodec.decode(raw)
-            controller.updateSettings { s in
-                for d in decoded.dictionary where !s.dictionary.contains(d) { s.dictionary.append(d) }
-                for sn in decoded.snippets where !s.snippets.contains(sn) { s.snippets.append(sn) }
-                for r in decoded.appStyles {
-                    s.appStyles.removeAll { $0.packageName == r.packageName }
-                    s.appStyles.append(r)
-                }
-            }
+            let decoded = try controller.importBackup(raw)
             backupMessage = "Imported \(decoded.dictionary.count) terms, \(decoded.snippets.count) snippets, \(decoded.appStyles.count) app rules."
         } catch {
             backupMessage = "Import failed: \(error.localizedDescription)"
@@ -574,7 +567,7 @@ private struct ModelsSettingsTab: View {
                         spec: spec,
                         isInstalled: controller.settings.installedAsrModels.contains { $0.catalogId == spec.id },
                         busy: controller.isImportingModel,
-                        onDownload: { ModelManager.openDownloadInBrowser(spec) },
+                        onDownload: { openDownload(spec) },
                         onImport: { controller.importAsrModel(expectedSpec: spec) }
                     )
                 }
@@ -636,7 +629,7 @@ private struct ModelsSettingsTab: View {
                         spec: spec,
                         isInstalled: controller.settings.installedLlmModels.contains { $0.catalogId == spec.id },
                         busy: controller.isImportingModel,
-                        onDownload: { ModelManager.openDownloadInBrowser(spec) },
+                        onDownload: { openDownload(spec) },
                         onImport: { controller.importLlmModel(expectedSpec: spec) }
                     )
                 }
@@ -766,4 +759,10 @@ private struct AudioPrivacyTab: View {
         }
         .formStyle(.grouped)
     }
+}
+
+/// Hands the official download link to the user's browser: Sotto itself never connects.
+@MainActor
+private func openDownload(_ spec: OfficialModelSpec) {
+    if let url = URL(string: spec.downloadUrl) { NSWorkspace.shared.open(url) }
 }

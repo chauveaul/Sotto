@@ -1,16 +1,10 @@
 import AppKit
+import SottoCore
 
 /// Subtle optional system audio cues for recording lifecycle events.
 @MainActor
 enum SoundFeedback {
-    enum Cue {
-        case start
-        case stop
-        case cancel
-        case error
-    }
-
-    static func play(_ cue: Cue, enabled: Bool) {
+    static func play(_ cue: SoundCue, enabled: Bool) {
         guard enabled else { return }
         let name: NSSound.Name
         switch cue {

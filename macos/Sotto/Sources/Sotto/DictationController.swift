@@ -2,63 +2,69 @@ import AVFoundation
 import AppKit
 import Combine
 import SottoCore
+import SottoEngine
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum DictationState: Equatable {
-    case idle
-    case recording(started: Date)
-    case transcribing(String)
-    case done(String)
-    case failed(String)
-}
-
-/// Central coordinator for Sotto on macOS: notch panel, menu bar icon, settings,
-/// microphone capture, live Silero VAD auto-stop, Accessibility context, ASR +
-/// local Smart LLM cleanup / Select-to-Rewrite, offline file transcription, and pasting.
+/// Coordinates Sotto on macOS: the edge panel, menu bar icon, settings window,
+/// hotkeys and permissions, around the dictation flow shared with Linux (`AppCore`).
 @MainActor
 final class DictationController: ObservableObject {
-    @Published private(set) var state: DictationState = .idle
     @Published private(set) var hovered = false
-    @Published private(set) var levels: [Float] = Array(repeating: 0, count: 16)
     @Published private(set) var geometry = DockGeometry.current()
     @Published private(set) var micGranted = Permissions.microphone == .authorized
     @Published private(set) var axTrusted = Permissions.accessibilityTrusted
-    @Published private(set) var isEngineReady = false
-    @Published private(set) var engineError: String?
-    @Published private(set) var isMicSilent = false
-    @Published private(set) var isRewriteMode = false
     @Published private(set) var hotKeyConflict = false
-    @Published private(set) var isImportingModel = false
-    @Published private(set) var canUndo = false
-    @Published var modelStatusMessage: String?
-    @Published var fileTranscriptResult: (fileName: String, text: String)?
 
-    let settingsStore = SettingsStore()
-    var settings: SottoSettings { settingsStore.settings }
+    // Shared state. `objectWillChange` is sent by the hooks installed in `init`.
+    var state: DictationState { core.session.state }
+    var levels: [Float] { core.session.levels }
+    var isMicSilent: Bool { core.session.isMicSilent }
+    var isRewriteMode: Bool { core.session.isRewriteMode }
+    var canUndo: Bool { core.session.canUndo }
+    var isEngineReady: Bool { core.isEngineReady }
+    var engineError: String? { core.engineError }
+    var isImportingModel: Bool { core.isImportingModel }
+    var modelStatusMessage: String? { core.modelStatusMessage }
+    var fileTranscriptResult: AppCore.FileTranscript? { core.fileTranscript }
+    var settings: SottoSettings { core.settings }
 
+    private var core: AppCore!
     private let panel = NotchPanel()
-    private let livePreview = LivePreviewController()
-    private let recorder = AudioRecorder()
-    private let cleanupService = SmartCleanupService()
-    private var engine: SpeechEngine?
-    private var liveVad: LiveVadMonitor?
-    private var livePreviewTask: Task<Void, Never>?
-    private var liveSettleWork: DispatchWorkItem?
-    private var lastLiveRaw = ""
-    private var lastLiveCleaned = ""
     private var hotKey: GlobalHotKey?
     private var escapeHotKey: EscapeCancelHotKey?
     private var menuBar: MenuBarController?
     private var settingsWindow: SettingsWindowController?
-    private var capturedContext: FocusedTextSnapshot?
-    private var lastInsertedText: String?
     private var monitors: [Any] = []
     private var collapseWork: DispatchWorkItem?
-    private var resetWork: DispatchWorkItem?
     private var permissionTimer: Timer?
     private var observers: [NSObjectProtocol] = []
-    private var settingsCancellable: AnyCancellable?
+
+    init() {
+        core = AppCore(audio: AudioRecorder(), preview: LivePreviewController(), platform: self)
+        core.onWillChange = { [weak self] in self?.objectWillChange.send() }
+        core.onSettingsChanged = { [weak self] old, new in self?.settingsChanged(from: old, to: new) }
+        core.session.applyChange = { [weak self] animated, change in
+            if animated {
+                withAnimation(Motion.standard) {
+                    self?.objectWillChange.send()
+                    change()
+                }
+            } else {
+                self?.objectWillChange.send()
+                change()
+            }
+        }
+        core.session.onStateChanged = { [weak self] in self?.stateChanged() }
+        core.session.onWillRecord = { [weak self] in
+            guard let self else { return }
+            if self.settings.displayPlacement != .rightEdge { self.layoutPanel() }
+            self.collapseWork?.cancel()
+            self.collapseWork = nil
+            self.hovered = false
+        }
+        LoginItem.syncFromSystem(core)
+    }
 
     // MARK: Layout
 
@@ -159,33 +165,13 @@ final class DictationController: ObservableObject {
 
         hotKey = GlobalHotKey(
             spec: settings.hotKey,
-            onKeyDown: { [weak self] in self?.handleHotKeyDown() },
-            onKeyUp: { [weak self] in self?.handleHotKeyUp() }
+            onKeyDown: { [weak self] in self?.core.session.hotKeyDown() },
+            onKeyUp: { [weak self] in self?.core.session.hotKeyUp() }
         )
         hotKeyConflict = !(hotKey?.isRegistered ?? false)
 
         escapeHotKey = EscapeCancelHotKey { [weak self] in
             self?.cancel()
-        }
-
-        recorder.preferredDeviceUID = settings.preferredInputDeviceUID
-        recorder.onLevels = { [weak self] levels in
-            MainActor.assumeIsolated { self?.levels = levels }
-        }
-        recorder.onChunk = { [weak self] chunk in
-            self?.liveVad?.feed(chunk)
-        }
-        recorder.onMicSilentChanged = { [weak self] silent in
-            MainActor.assumeIsolated {
-                guard let self, case .recording = self.state else { return }
-                withAnimation(Motion.standard) { self.isMicSilent = silent }
-            }
-        }
-        recorder.onMaxDurationReached = { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, case .recording = self.state else { return }
-                self.finish()
-            }
         }
 
         observers.append(
@@ -201,32 +187,16 @@ final class DictationController: ObservableObject {
                 Task { @MainActor in self?.refreshPermissions() }
             })
 
-        settingsCancellable = settingsStore.$settings.sink { [weak self] newSettings in
-            guard let self else { return }
-            self.objectWillChange.send()
-            self.recorder.preferredDeviceUID = newSettings.preferredInputDeviceUID
-            if self.hotKey?.currentSpec != newSettings.hotKey {
-                self.hotKeyConflict = !(self.hotKey?.register(spec: newSettings.hotKey) ?? false)
-            }
-            self.layoutPanel()
-            self.updatePanelVisibility()
-            self.syncMenuBar()
-        }
-
         startPermissionPollingIfNeeded()
-        loadEngine()
+        core.loadEngine()
     }
 
     func shutdown() {
         permissionTimer?.invalidate()
         permissionTimer = nil
-        stopLivePreview(hidePanel: true)
-        liveVad?.cancel()
-        liveVad = nil
+        core.shutdown()
         escapeHotKey?.deactivate()
-        if recorder.isRecording { _ = recorder.stop() }
         hotKey?.stop()
-        cleanupService.unload()
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors.removeAll()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -234,9 +204,19 @@ final class DictationController: ObservableObject {
     }
 
     func updateSettings(_ mutate: (inout SottoSettings) -> Void) {
-        var copy = settingsStore.settings
-        mutate(&copy)
-        settingsStore.settings = copy
+        core.updateSettings(mutate)
+    }
+
+    func importBackup(_ json: String) throws -> VocabularyBackup { try core.importBackup(json) }
+
+    private func settingsChanged(from old: SottoSettings, to new: SottoSettings) {
+        if old.launchAtLogin != new.launchAtLogin { LoginItem.apply(new.launchAtLogin) }
+        if let hotKey, hotKey.currentSpec != new.hotKey {
+            hotKeyConflict = !hotKey.register(spec: new.hotKey)
+        }
+        layoutPanel()
+        updatePanelVisibility()
+        syncMenuBar()
     }
 
     func openSettings() {
@@ -247,37 +227,11 @@ final class DictationController: ObservableObject {
         settingsWindow?.show()
     }
 
-    // MARK: Speech Engine
+    // MARK: Models
 
-    func loadEngine() {
-        let model = settings.activeAsrModel()
-        isEngineReady = false
-        engineError = nil
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try SpeechEngine(model: model) }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    switch result {
-                    case .success(let loaded):
-                        self.engine = loaded
-                        self.isEngineReady = true
-                        self.engineError = nil
-                    case .failure(let error):
-                        self.engine = nil
-                        self.isEngineReady = false
-                        self.engineError = error.localizedDescription
-                    }
-                }
-            }
-        }
-    }
-
-    func selectAsrModel(id: String) {
-        guard settings.activeAsrModelId != id else { return }
-        updateSettings { $0.activeAsrModelId = id }
-        loadEngine()
-    }
+    func selectAsrModel(id: String) { core.selectAsrModel(id: id) }
+    func deleteAsrModel(_ model: InstalledAsrModel) { core.deleteAsrModel(model) }
+    func deleteLlmModel(_ model: InstalledLlmModel) { core.deleteLlmModel(model) }
 
     func cycleTone() {
         let all = StyleTone.allCases
@@ -297,353 +251,12 @@ final class DictationController: ObservableObject {
         selectAsrModel(id: next.id)
     }
 
-    func undoLast() {
-        guard TextInserter.undoLastInsert() else {
-            show(.done("Allow pasting to undo"), for: 2.5)
-            return
-        }
-        lastInsertedText = nil
-        canUndo = false
-        show(.done("Undone"), for: 1.0)
-    }
-
-    // MARK: Hotkey Handling
-
-    private func handleHotKeyDown() {
-        switch settings.recordingMode {
-        case .holdToTalk:
-            if case .idle = state { begin() }
-            else if case .done = state { begin() }
-            else if case .failed = state { begin() }
-        case .toggle, .autoStop:
-            toggle()
-        }
-    }
-
-    private func handleHotKeyUp() {
-        if settings.recordingMode == .holdToTalk, case .recording = state {
-            finish()
-        }
-    }
-
     // MARK: Dictation
 
-    func toggle() {
-        switch state {
-        case .idle, .done, .failed: begin()
-        case .recording: finish()
-        case .transcribing: break
-        }
-    }
-
-    func begin() {
-        refreshPermissions()
-        switch Permissions.microphone {
-        case .authorized:
-            break
-        case .notDetermined:
-            Permissions.requestMicrophone { [weak self] granted in
-                guard let self else { return }
-                self.refreshPermissions()
-                if granted { self.begin() } else { self.fail("Microphone access is off") }
-            }
-            return
-        default:
-            fail("Turn on Sotto in Privacy & Security > Microphone")
-            Permissions.openMicrophoneSettings()
-            return
-        }
-
-        guard let engine else {
-            fail(engineError ?? "The speech model is still loading")
-            return
-        }
-
-        // Capture focused app, cursor context, password-field flag, and selected text before recording.
-        let snapshot = AccessibilityContext.capture()
-        capturedContext = snapshot
-
-        let hasLlm = settings.activeLlmModel() != nil && LlamaBridge.shared.isAvailable
-        isRewriteMode = !snapshot.isPasswordField
-            && !snapshot.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && hasLlm
-
-        if settings.displayPlacement == .activeScreen || settings.displayPlacement == .menuBarOnly {
-            layoutPanel()
-        }
-
-        // Attach live Silero VAD when hands-free auto-stop is active.
-        liveVad?.cancel()
-        liveVad = nil
-        if settings.recordingMode == .autoStop {
-            let silenceSec = Float(settings.vadSilenceMs) / 1000.0
-            liveVad = engine.makeLiveVadMonitor(minSilenceSeconds: silenceSec) { [weak self] in
-                guard let self, case .recording = self.state else { return }
-                self.finish()
-            }
-        }
-
-        recorder.preferredDeviceUID = settings.preferredInputDeviceUID
-        do {
-            try recorder.start()
-        } catch {
-            liveVad?.cancel()
-            liveVad = nil
-            fail(error.localizedDescription)
-            return
-        }
-
-        escapeHotKey?.activate()
-        SoundFeedback.play(.start, enabled: settings.soundFeedback)
-        resetWork?.cancel()
-        collapseWork?.cancel()
-        collapseWork = nil
-        hovered = false
-        isMicSilent = false
-        setState(.recording(started: Date()))
-
-        if settings.liveTranscription && !snapshot.isPasswordField {
-            livePreview.showListening(caretRect: snapshot.caretScreenRect)
-            startLivePreviewLoop(engine: engine, currentSettings: settings, snapshot: snapshot)
-        } else {
-            livePreview.hide(reason: "disabledOrPassword")
-        }
-    }
-
-    private func startLivePreviewLoop(
-        engine: SpeechEngine,
-        currentSettings: SottoSettings,
-        snapshot: FocusedTextSnapshot
-    ) {
-        stopLivePreview(hidePanel: false)
-        lastLiveRaw = ""
-        lastLiveCleaned = ""
-
-        let tone = currentSettings.tone(forBundleId: snapshot.appBundleId)
-        let context = DictationContext(
-            textBeforeCursor: "",
-            appBundleId: snapshot.appBundleId,
-            isPasswordField: snapshot.isPasswordField,
-            tone: tone
-        )
-        let options = currentSettings.fastCleanupOptions
-        let minNewSamples = Int(Double(AudioChunking.sampleRate) * (engine.modelKind == .parakeetTdt ? 0.45 : 0.30))
-        let pollNs: UInt64 = 220_000_000
-        let windowLimitSamples = AudioChunking.sampleRate * 20
-        let slideStepSamples = AudioChunking.sampleRate * 16
-
-        livePreviewTask = Task { [weak self] in
-            var frozenPrefix = ""
-            var windowStart = 0
-            var lastSampleCount = 0
-
-            try? await Task.sleep(nanoseconds: 280_000_000)
-
-            while !Task.isCancelled {
-                guard let self, case .recording = self.state else { break }
-                let allSamples = self.recorder.snapshotSamples()
-                let newCount = allSamples.count - lastSampleCount
-
-                if newCount >= minNewSamples {
-                    let deltaSlice = Array(allSamples[lastSampleCount..<allSamples.count])
-                    lastSampleCount = allSamples.count
-
-                    if AudioChunking.peakAmplitude(deltaSlice) >= AudioChunking.silentMicPeakThreshold {
-                        // Keep the active decode window bounded so long dictations stay snappy.
-                        if allSamples.count - windowStart > windowLimitSamples, !self.lastLiveRaw.isEmpty {
-                            frozenPrefix = self.lastLiveRaw
-                            windowStart = max(0, allSamples.count - (windowLimitSamples - slideStepSamples))
-                        }
-
-                        let slice = Array(allSamples[windowStart..<allSamples.count])
-                        let partial = await engine.transcribePreview(slice)
-                        if Task.isCancelled { break }
-                        guard case .recording = self.state else { break }
-
-                        let combinedRaw: String
-                        if frozenPrefix.isEmpty {
-                            combinedRaw = partial
-                        } else if partial.isEmpty {
-                            combinedRaw = frozenPrefix
-                        } else {
-                            combinedRaw = "\(frozenPrefix) \(partial)"
-                        }
-
-                        if !combinedRaw.isEmpty, combinedRaw != self.lastLiveRaw {
-                            let diff = LiveTranscriptDiffer.build(
-                                rawTranscript: combinedRaw,
-                                previousCleaned: self.lastLiveCleaned,
-                                options: options,
-                                context: context,
-                                markAllSettled: false
-                            )
-                            self.lastLiveRaw = combinedRaw
-                            self.lastLiveCleaned = diff.cleanedText
-                            self.livePreview.update(tokens: diff.tokens, finalizing: false)
-
-                            // Smoothly settle orange new words into grey after a brief pause.
-                            self.liveSettleWork?.cancel()
-                            if diff.hasFreshTokens {
-                                let settleRaw = combinedRaw
-                                let settleCleaned = diff.cleanedText
-                                let work = DispatchWorkItem { [weak self] in
-                                    MainActor.assumeIsolated {
-                                        guard let self, case .recording = self.state,
-                                            self.lastLiveRaw == settleRaw
-                                        else { return }
-                                        let settled = LiveTranscriptDiffer.build(
-                                            rawTranscript: settleRaw,
-                                            previousCleaned: settleCleaned,
-                                            options: options,
-                                            context: context,
-                                            markAllSettled: true
-                                        )
-                                        self.livePreview.update(tokens: settled.tokens, finalizing: false)
-                                    }
-                                }
-                                self.liveSettleWork = work
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
-                            }
-                        }
-                    }
-                }
-
-                try? await Task.sleep(nanoseconds: pollNs)
-            }
-        }
-    }
-
-    private func stopLivePreview(hidePanel: Bool) {
-        livePreviewTask?.cancel()
-        livePreviewTask = nil
-        liveSettleWork?.cancel()
-        liveSettleWork = nil
-        if hidePanel {
-            livePreview.hide(reason: "stopLivePreview")
-            lastLiveRaw = ""
-            lastLiveCleaned = ""
-        }
-    }
-
-    func finish() {
-        guard case .recording = state, let engine else { return }
-        stopLivePreview(hidePanel: false)
-        if !lastLiveCleaned.isEmpty {
-            let finalPreview = LiveTranscriptDiffer.build(
-                rawTranscript: lastLiveRaw,
-                previousCleaned: lastLiveCleaned,
-                options: settings.fastCleanupOptions,
-                context: DictationContext(tone: settings.tone(forBundleId: capturedContext?.appBundleId)),
-                markAllSettled: true
-            )
-            livePreview.update(tokens: finalPreview.tokens, finalizing: true)
-        }
-        escapeHotKey?.deactivate()
-        liveVad?.cancel()
-        liveVad = nil
-        let samples = recorder.stop()
-        levels = Array(repeating: 0, count: levels.count)
-        isMicSilent = false
-
-        guard samples.count >= AudioChunking.sampleRate / 4 else {
-            isRewriteMode = false
-            livePreview.hide(reason: "tooShort")
-            SoundFeedback.play(.cancel, enabled: settings.soundFeedback)
-            show(.done("Nothing heard"), for: 1.2)
-            return
-        }
-
-        let currentSettings = settings
-        let snapshot = capturedContext
-        let rewriteActive = isRewriteMode
-        isRewriteMode = false
-
-        SoundFeedback.play(.stop, enabled: currentSettings.soundFeedback)
-        setState(.transcribing(rewriteActive ? "Rewriting…" : "Transcribing…"))
-
-        Task { [weak self] in
-            let silenceSec = Float(currentSettings.vadSilenceMs) / 1000.0
-            let raw = await engine.transcribeRaw(samples, minSilenceSeconds: silenceSec)
-            guard let self else { return }
-
-            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                self.livePreview.hide(reason: "emptyTranscript")
-                self.show(.done("Nothing heard"), for: 1.2)
-                return
-            }
-
-            // Hands-free "delete that" undo of the previous insertion.
-            if !rewriteActive, self.lastInsertedText != nil, SmartCleanupLogic.isUndoCommand(raw) {
-                self.livePreview.hide(reason: "undo")
-                if TextInserter.undoLastInsert() {
-                    self.lastInsertedText = nil
-                    self.canUndo = false
-                    self.show(.done("Undone"), for: 1.0)
-                } else {
-                    self.show(.done("Allow pasting to undo"), for: 2.5)
-                }
-                return
-            }
-
-            let tone = currentSettings.tone(forBundleId: snapshot?.appBundleId)
-            let context = DictationContext(
-                textBeforeCursor: snapshot?.textBeforeCursor ?? "",
-                appBundleId: snapshot?.appBundleId,
-                isPasswordField: snapshot?.isPasswordField ?? false,
-                tone: tone
-            )
-
-            if rewriteActive, let selected = snapshot?.selectedText, !selected.isEmpty {
-                if let rewritten = await self.cleanupService.rewriteSelection(
-                    selectedText: selected,
-                    instruction: raw,
-                    settings: currentSettings,
-                    context: context
-                ) {
-                    self.deliver(rewritten.text, label: "Rewritten")
-                    return
-                }
-            }
-
-            let result = await self.cleanupService.clean(
-                rawTranscript: raw,
-                settings: currentSettings,
-                context: context
-            )
-            self.deliver(result.text, label: result.usedSmartLlm ? "Polished" : "Inserted")
-        }
-    }
-
-    func cancel() {
-        guard case .recording = state else { return }
-        stopLivePreview(hidePanel: true)
-        escapeHotKey?.deactivate()
-        liveVad?.cancel()
-        liveVad = nil
-        _ = recorder.stop()
-        levels = Array(repeating: 0, count: levels.count)
-        isMicSilent = false
-        isRewriteMode = false
-        SoundFeedback.play(.cancel, enabled: settings.soundFeedback)
-        setState(.idle)
-    }
-
-    private func deliver(_ text: String, label: String) {
-        livePreview.hide(reason: "deliver")
-        guard !text.isEmpty else {
-            show(.done("Nothing heard"), for: 1.2)
-            return
-        }
-        lastInsertedText = text
-        switch TextInserter.insert(text) {
-        case .pasted:
-            canUndo = true
-            show(.done(label), for: 1.2)
-        case .copiedOnly:
-            canUndo = false
-            show(.done("Copied. Allow pasting to insert automatically"), for: 3.5)
-        }
-    }
+    func toggle() { core.session.toggle() }
+    func finish() { core.session.finish() }
+    func cancel() { core.session.cancel() }
+    func undoLast() { core.session.undoLast() }
 
     // MARK: Offline Audio File Transcription
 
@@ -659,47 +272,14 @@ final class DictationController: ObservableObject {
     }
 
     func transcribeAudioFile(url: URL) {
-        guard let engine else {
-            fail(engineError ?? "Speech model is still loading")
-            return
-        }
-        let ext = url.pathExtension.lowercased()
-        guard AudioFileTranscriber.supportedExtensions.contains(ext) else {
-            fail("Unsupported audio format: .\(ext)")
-            return
-        }
-        let currentSettings = settings
-        let fileName = url.lastPathComponent
-        setState(.transcribing("Transcribing \(fileName)…"))
-
-        Task { [weak self] in
-            do {
-                let samples = try await AudioFileTranscriber.decodeTo16kMono(url)
-                let raw = await engine.transcribeRaw(samples, minSilenceSeconds: 1.1)
-                let context = DictationContext(tone: currentSettings.defaultTone)
-                let cleaned = await self?.cleanupService.clean(
-                    rawTranscript: raw,
-                    settings: currentSettings,
-                    context: context
-                )
-                guard let self else { return }
-                let text = cleaned?.text ?? raw
-                guard !text.isEmpty else {
-                    self.show(.done("No speech detected in \(fileName)"), for: 2.5)
-                    return
-                }
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(text, forType: .string)
-                self.fileTranscriptResult = (fileName: fileName, text: text)
-                self.show(.done("Transcribed & copied (\(text.count) chars)"), for: 3.0)
-            } catch {
-                self?.fail(error.localizedDescription)
-            }
+        core.transcribeAudioFile(url: url, decode: { try await AudioFileTranscriber.decodeTo16kMono($0) }) { text in
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
         }
     }
 
-    // MARK: Model Import / Delete
+    // MARK: Model Import
 
     func importAsrModel(expectedSpec: OfficialModelSpec?) {
         let panel = NSOpenPanel()
@@ -710,27 +290,7 @@ final class DictationController: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        isImportingModel = true
-        modelStatusMessage = "Verifying SHA-256 & extracting \(url.lastPathComponent)…"
-        Task { [weak self] in
-            do {
-                let installed = try await ModelManager.importAsrModel(from: url, expectedSpec: expectedSpec)
-                guard let self else { return }
-                self.updateSettings { s in
-                    s.installedAsrModels.removeAll { $0.id == installed.id }
-                    s.installedAsrModels.append(installed)
-                    s.activeAsrModelId = installed.id
-                }
-                self.isImportingModel = false
-                self.modelStatusMessage = installed.verifiedSha256
-                    ? "Verified SHA-256 & activated \(installed.displayName)."
-                    : "Imported & activated \(installed.displayName)."
-                self.loadEngine()
-            } catch {
-                self?.isImportingModel = false
-                self?.modelStatusMessage = error.localizedDescription
-            }
-        }
+        core.importAsrModel(from: url, expectedSpec: expectedSpec)
     }
 
     func importLlmModel(expectedSpec: OfficialModelSpec?) {
@@ -742,79 +302,12 @@ final class DictationController: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        isImportingModel = true
-        modelStatusMessage = "Verifying SHA-256 & copying \(url.lastPathComponent)…"
-        Task { [weak self] in
-            do {
-                let installed = try await ModelManager.importLlmModel(from: url, expectedSpec: expectedSpec)
-                guard let self else { return }
-                self.updateSettings { s in
-                    s.installedLlmModels.removeAll { $0.id == installed.id }
-                    s.installedLlmModels.append(installed)
-                    s.activeLlmModelId = installed.id
-                    s.cleanupMode = .smart
-                }
-                self.isImportingModel = false
-                self.modelStatusMessage = installed.verifiedSha256
-                    ? "Verified SHA-256 & enabled Smart LLM (\(installed.displayName))."
-                    : "Imported & enabled Smart LLM (\(installed.displayName))."
-            } catch {
-                self?.isImportingModel = false
-                self?.modelStatusMessage = error.localizedDescription
-            }
-        }
-    }
-
-    func deleteAsrModel(_ model: InstalledAsrModel) {
-        guard !model.isBundled else { return }
-        ModelManager.deleteAsrModel(model)
-        let wasActive = settings.activeAsrModelId == model.id
-        updateSettings { s in
-            s.installedAsrModels.removeAll { $0.id == model.id }
-            if s.activeAsrModelId == model.id {
-                s.activeAsrModelId = SottoSettings.bundledMoonshineId
-            }
-        }
-        if wasActive { loadEngine() }
-    }
-
-    func deleteLlmModel(_ model: InstalledLlmModel) {
-        cleanupService.unload()
-        ModelManager.deleteLlmModel(model)
-        updateSettings { s in
-            s.installedLlmModels.removeAll { $0.id == model.id }
-            if s.activeLlmModelId == model.id {
-                s.activeLlmModelId = s.installedLlmModels.first?.id
-                if s.activeLlmModelId == nil { s.cleanupMode = .fast }
-            }
-        }
+        core.importLlmModel(from: url, expectedSpec: expectedSpec)
     }
 
     // MARK: State Helpers
 
-    private func fail(_ message: String) {
-        SoundFeedback.play(.error, enabled: settings.soundFeedback)
-        show(.failed(message), for: 3.5)
-    }
-
-    private func show(_ new: DictationState, for seconds: Double) {
-        setState(new)
-        resetWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                switch self.state {
-                case .done, .failed: self.setState(.idle)
-                default: break
-                }
-            }
-        }
-        resetWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
-    }
-
-    private func setState(_ new: DictationState) {
-        withAnimation(Motion.standard) { state = new }
+    private func stateChanged() {
         updatePanelVisibility()
         updateMouseHandling()
         syncMenuBar()
@@ -943,8 +436,51 @@ final class DictationController: ObservableObject {
         switch state {
         case .idle: panel.ignoresMouseEvents = !hovered
         case .recording: panel.ignoresMouseEvents = false
+        // The Undo button needs clicks.
+        case .done where canUndo: panel.ignoresMouseEvents = false
         default: panel.ignoresMouseEvents = true
         }
         if !panel.ignoresMouseEvents && isPanelVisible { panel.orderFrontRegardless() }
+    }
+}
+
+// MARK: - Platform services for the shared dictation flow
+
+extension DictationController: DictationPlatform {
+    var copiedOnlyMessage: String { "Copied. Allow pasting to insert automatically" }
+    var undoUnavailableMessage: String { "Allow pasting to undo" }
+
+    func microphoneReadiness() -> MicrophoneReadiness {
+        refreshPermissions()
+        switch Permissions.microphone {
+        case .authorized:
+            return .ready
+        case .notDetermined:
+            Permissions.requestMicrophone { [weak self] granted in
+                guard let self else { return }
+                self.refreshPermissions()
+                if granted {
+                    self.core.session.begin()
+                } else {
+                    self.core.session.fail("Microphone access is off")
+                }
+            }
+            return .pending
+        default:
+            Permissions.openMicrophoneSettings()
+            return .blocked("Turn on Sotto in Privacy & Security > Microphone")
+        }
+    }
+
+    func captureContext() -> FocusedTextSnapshot { AccessibilityContext.capture() }
+
+    func insert(_ text: String) -> InsertOutcome { TextInserter.insert(text) }
+
+    func undoLastInsert() -> Bool { TextInserter.undoLastInsert() }
+
+    func play(_ cue: SoundCue) { SoundFeedback.play(cue, enabled: settings.soundFeedback) }
+
+    func setCancelKeyActive(_ active: Bool) {
+        if active { escapeHotKey?.activate() } else { escapeHotKey?.deactivate() }
     }
 }

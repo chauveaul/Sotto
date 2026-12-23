@@ -12,6 +12,8 @@ VENDOR="$ROOT/macos/Sotto/Vendor"
 ANDROID_MODELS="$ROOT/app/src/main/assets/models"
 
 SHERPA_VERSION="2.0.3"
+# Also in scripts/fetch-deps.sh and nix/llama.nix. CI checks that they match.
+LLAMA_COMMIT="66f43d51f11f5e5300e3195a4e96add8fd359e2e"
 SHERPA_BASE="https://github.com/k2-fsa/sherpa-onnx/releases/download"
 SHERPA_PKG="sherpa-onnx-v${SHERPA_VERSION}-osx-universal2-shared"
 MOONSHINE="sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27"
@@ -56,8 +58,11 @@ fi
 
 if [ "${SOTTO_SKIP_LLAMA:-0}" != "1" ]; then
   if [ ! -d "$ROOT/third_party/llama.cpp" ]; then
-    echo "Cloning llama.cpp..."
-    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$ROOT/third_party/llama.cpp"
+    echo "Fetching llama.cpp..."
+    # A single pinned commit. `git clone` can't check one out directly.
+    git init -q "$ROOT/third_party/llama.cpp"
+    git -C "$ROOT/third_party/llama.cpp" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_COMMIT"
+    git -C "$ROOT/third_party/llama.cpp" checkout -q FETCH_HEAD
   fi
 
   LLAMA_LIB="$VENDOR/llama/lib/libsotto_llama.dylib"
@@ -65,7 +70,7 @@ if [ "${SOTTO_SKIP_LLAMA:-0}" != "1" ]; then
     if command -v cmake >/dev/null 2>&1; then
       echo "Building universal libsotto_llama.dylib (arm64 + x86_64)..."
       LLAMA_BUILD="$tmp/llama-build"
-      cmake -S "$ROOT/macos/Sotto/Native" -B "$LLAMA_BUILD" \
+      cmake -S "$ROOT/shared/Native" -B "$LLAMA_BUILD" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
         -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0

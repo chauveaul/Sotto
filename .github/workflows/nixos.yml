@@ -1,0 +1,61 @@
+name: NixOS
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "linux/**"
+      - "shared/**"
+      - "nix/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "app/build.gradle.kts"
+      - "scripts/fetch-deps.sh"
+      - "scripts/fetch-macos-deps.sh"
+      - ".github/workflows/nixos.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+  # release.yml runs this before publishing.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: x86_64-linux, runner: ubuntu-24.04 }
+          - { system: aarch64-linux, runner: ubuntu-24.04-arm }
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Same llama.cpp everywhere
+        run: scripts/check-llama-pin.sh
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Evaluate the flake for both architectures
+        run: nix flake check --all-systems --no-build
+
+      - name: Build the package
+        run: nix build -L .#sotto
+
+      - name: Unit tests, with the real speech model
+        run: nix build -L --no-link .#checks.${{ matrix.system }}.tests
+
+      - name: Launch, and speech into a text field, on a headless desktop
+        run: nix build -L --no-link .#checks.${{ matrix.system }}.desktop
+
+      # GitHub's ARM runners can't run virtual machines.
+      - name: Clean NixOS with the module, and no network access
+        if: matrix.system == 'x86_64-linux'
+        run: nix build -L --no-link .#checks.${{ matrix.system }}.vm

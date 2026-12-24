@@ -1,6 +1,8 @@
 #include <jni.h>
 #include <android/log.h>
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -58,7 +60,7 @@ std::string build_prompt(const llama_model * model, const std::string & system_p
         buf.data(),
         static_cast<int32_t>(buf.size())
     );
-    if (needed > static_cast<int32_t>(buf.size())) {
+    if (needed >= static_cast<int32_t>(buf.size())) {
         buf.resize(static_cast<size_t>(needed) + 1);
         needed = llama_chat_apply_template(
             tmpl != nullptr ? tmpl : "chatml",
@@ -69,7 +71,7 @@ std::string build_prompt(const llama_model * model, const std::string & system_p
             static_cast<int32_t>(buf.size())
         );
     }
-    if (needed > 0) {
+    if (needed > 0 && static_cast<size_t>(needed) <= buf.size()) {
         return std::string(buf.data(), static_cast<size_t>(needed));
     }
 
@@ -77,6 +79,66 @@ std::string build_prompt(const llama_model * model, const std::string & system_p
     return "<|im_start|>system\n" + system_prompt +
            "<|im_end|>\n<|im_start|>user\n" + user_text +
            "<|im_end|>\n<|im_start|>assistant\n";
+}
+
+jstring utf8_to_jstring(JNIEnv * env, const std::string & utf8) {
+    // Convert standard UTF-8 (including 4-byte supplementary codepoints) to UTF-16 so
+    // ART's CheckJNI never aborts on NewStringUTF Modified-UTF-8 validation or truncated sequences.
+    std::vector<jchar> utf16;
+    utf16.reserve(utf8.size());
+    const size_t len = utf8.size();
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = static_cast<uint8_t>(utf8[i]);
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            uint8_t c1 = static_cast<uint8_t>(utf8[i + 1]);
+            if ((c1 & 0xC0) == 0x80) {
+                cp = ((c & 0x1F) << 6) | (c1 & 0x3F);
+                i += 2;
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            uint8_t c1 = static_cast<uint8_t>(utf8[i + 1]);
+            uint8_t c2 = static_cast<uint8_t>(utf8[i + 2]);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+                cp = ((c & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
+                i += 3;
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            uint8_t c1 = static_cast<uint8_t>(utf8[i + 1]);
+            uint8_t c2 = static_cast<uint8_t>(utf8[i + 2]);
+            uint8_t c3 = static_cast<uint8_t>(utf8[i + 3]);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+                cp = ((c & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+                i += 4;
+            } else {
+                i += 1;
+                continue;
+            }
+        } else {
+            i += 1;
+            continue;
+        }
+        if (cp <= 0xFFFF) {
+            if (cp < 0xD800 || cp > 0xDFFF) {
+                utf16.push_back(static_cast<jchar>(cp));
+            }
+        } else if (cp <= 0x10FFFF) {
+            cp -= 0x10000;
+            utf16.push_back(static_cast<jchar>(0xD800 | (cp >> 10)));
+            utf16.push_back(static_cast<jchar>(0xDC00 | (cp & 0x3FF)));
+        }
+    }
+    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 #endif
 
@@ -205,7 +267,7 @@ Java_dev_chauveau_sotto_cleanup_LlamaNativeBridge_nativeRewrite(
         true,
         true
     );
-    if (n_tokens <= 0) {
+    if (n_tokens <= 0 || n_tokens > max_prompt_tokens) {
         LOGE("Tokenization failed (code=%d)", n_tokens);
         return nullptr;
     }
@@ -234,7 +296,9 @@ Java_dev_chauveau_sotto_cleanup_LlamaNativeBridge_nativeRewrite(
     llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
 
     std::string output;
-    const int32_t limit = maxTokens > 0 ? maxTokens : 160;
+    const int32_t ctx_remaining = std::max(0, static_cast<int32_t>(llama_n_ctx(g_session.ctx)) - n_tokens);
+    const int32_t requested_limit = maxTokens > 0 ? maxTokens : 160;
+    const int32_t limit = std::min(requested_limit, ctx_remaining);
     char piece_buf[128];
 
     for (int32_t step = 0; step < limit; ++step) {
@@ -250,8 +314,16 @@ Java_dev_chauveau_sotto_cleanup_LlamaNativeBridge_nativeRewrite(
         }
 
         int32_t n = llama_token_to_piece(g_session.vocab, id, piece_buf, sizeof(piece_buf), 0, false);
-        if (n > 0) {
+        if (n > 0 && static_cast<size_t>(n) <= sizeof(piece_buf)) {
             output.append(piece_buf, static_cast<size_t>(n));
+        } else if (n < 0) {
+            std::vector<char> big_buf(static_cast<size_t>(-n));
+            int32_t n2 = llama_token_to_piece(
+                g_session.vocab, id, big_buf.data(), static_cast<int32_t>(big_buf.size()), 0, false
+            );
+            if (n2 > 0 && static_cast<size_t>(n2) <= big_buf.size()) {
+                output.append(big_buf.data(), static_cast<size_t>(n2));
+            }
         }
 
         llama_batch next = llama_batch_get_one(&id, 1);
@@ -263,7 +335,7 @@ Java_dev_chauveau_sotto_cleanup_LlamaNativeBridge_nativeRewrite(
     }
 
     llama_sampler_free(smpl);
-    return env->NewStringUTF(output.c_str());
+    return utf8_to_jstring(env, output);
 #else
     (void) env;
     (void) systemPrompt;

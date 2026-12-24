@@ -35,7 +35,18 @@ Java_dev_chauveau_sotto_storage_NativeBzip2InputStream_nativeDecompress(
 ) {
     (void) clazz;
     bz_stream *stream = (bz_stream *) (intptr_t) handle;
-    if (stream == NULL) return BZ_PARAM_ERROR;
+    if (stream == NULL || inArray == NULL || outArray == NULL || countsOut == NULL) {
+        return BZ_PARAM_ERROR;
+    }
+
+    jsize inCap = (*env)->GetArrayLength(env, inArray);
+    jsize outCap = (*env)->GetArrayLength(env, outArray);
+    jsize countsCap = (*env)->GetArrayLength(env, countsOut);
+    if (inOffset < 0 || inLength < 0 || inOffset > inCap - inLength ||
+        outOffset < 0 || outLength < 0 || outOffset > outCap - outLength ||
+        countsCap < 2) {
+        return BZ_PARAM_ERROR;
+    }
 
     jbyte *inPtr = (*env)->GetByteArrayElements(env, inArray, NULL);
     jbyte *outPtr = (*env)->GetByteArrayElements(env, outArray, NULL);

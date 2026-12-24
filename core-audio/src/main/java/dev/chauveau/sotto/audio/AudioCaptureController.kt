@@ -13,11 +13,14 @@ import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -49,7 +52,9 @@ class AudioCaptureController(context: Context) {
     private val _activeInputLabel = MutableStateFlow<String?>(null)
     val activeInputLabel: StateFlow<String?> = _activeInputLabel.asStateFlow()
 
+    private val stateLock = Any()
     private var recordJob: Job? = null
+    private var lastRecordJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var focusRequest: AudioFocusRequest? = null
     private var usedCommunicationDevice = false
@@ -99,77 +104,101 @@ class AudioCaptureController(context: Context) {
             rawTotalSamples = 0
         }
         vad?.reset()
-        activeVad = vad
-        audioRecord = recorder
-        startedAtMs = System.currentTimeMillis()
-        _micSilentWarning.value = false
 
-        configurePreferredMic(recorder, preferBluetoothMic)
-        requestTransientAudioFocus()
-        recorder.startRecording()
-        _isRecording.value = true
+        val recorderReleased = AtomicBoolean(false)
+        fun releaseRecorderOnce() {
+            if (recorderReleased.compareAndSet(false, true)) {
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+            }
+        }
 
-        recordJob = scope.launch(Dispatchers.IO) {
-            val pcmBuf = ShortArray(FRAME_SAMPLES)
-            var heardSpeech = false
-            var heardAnySignal = false
-            var lastSpeechMs = System.currentTimeMillis()
-            var autoStopFired = false
+        synchronized(stateLock) {
+            if (_isRecording.value) {
+                releaseRecorderOnce()
+                return true
+            }
+            activeVad = vad
+            audioRecord = recorder
+            startedAtMs = System.currentTimeMillis()
+            _micSilentWarning.value = false
 
-            while (isActive && _isRecording.value) {
-                val read = recorder.read(pcmBuf, 0, pcmBuf.size)
-                if (read <= 0) continue
+            configurePreferredMic(recorder, preferBluetoothMic)
+            requestTransientAudioFocus()
+            recorder.startRecording()
+            _isRecording.value = true
 
-                val floats = FloatArray(read)
-                var sumSq = 0.0
-                var maxAbs = 0
-                for (i in 0 until read) {
-                    val rawSample = pcmBuf[i].toInt()
-                    val absRaw = if (rawSample < 0) -rawSample else rawSample
-                    if (absRaw > maxAbs) maxAbs = absRaw
-                    val v = pcmBuf[i] / 32768.0f
-                    floats[i] = v
-                    sumSq += v * v
-                }
+            val job = scope.launch(Dispatchers.IO) {
+                try {
+                    val pcmBuf = ShortArray(FRAME_SAMPLES)
+                    var heardSpeech = false
+                    var heardAnySignal = false
+                    var lastSpeechMs = System.currentTimeMillis()
+                    var autoStopFired = false
 
-                if (maxAbs > 2) {
-                    heardAnySignal = true
-                    if (_micSilentWarning.value) _micSilentWarning.value = false
-                } else if (!heardAnySignal && System.currentTimeMillis() - startedAtMs >= 1800L) {
-                    _micSilentWarning.value = true
-                }
+                    while (isActive && _isRecording.value) {
+                        val read = recorder.read(pcmBuf, 0, pcmBuf.size)
+                        if (read <= 0) continue
 
-                val rms = sqrt(sumSq / read).toFloat()
-                // Smooth perceptual gain for waveform bars
-                val normalized = (rms * 5.5f).coerceIn(0f, 1f)
-                _amplitude.value = normalized
+                        val floats = FloatArray(read)
+                        var sumSq = 0.0
+                        var maxAbs = 0
+                        for (i in 0 until read) {
+                            val rawSample = pcmBuf[i].toInt()
+                            val absRaw = if (rawSample < 0) -rawSample else rawSample
+                            if (absRaw > maxAbs) maxAbs = absRaw
+                            val v = pcmBuf[i] / 32768.0f
+                            floats[i] = v
+                            sumSq += v * v
+                        }
 
-                synchronized(rawLock) {
-                    if (rawTotalSamples + read <= MAX_RECORDING_SAMPLES) {
-                        rawChunks.add(floats)
-                        rawTotalSamples += read
+                        if (maxAbs > 2) {
+                            heardAnySignal = true
+                            if (_micSilentWarning.value) _micSilentWarning.value = false
+                        } else if (!heardAnySignal && System.currentTimeMillis() - startedAtMs >= 1800L) {
+                            _micSilentWarning.value = true
+                        }
+
+                        val rms = sqrt(sumSq / read).toFloat()
+                        // Smooth perceptual gain for waveform bars
+                        val normalized = (rms * 5.5f).coerceIn(0f, 1f)
+                        _amplitude.value = normalized
+
+                        synchronized(rawLock) {
+                            if (rawTotalSamples + read <= MAX_RECORDING_SAMPLES) {
+                                rawChunks.add(floats)
+                                rawTotalSamples += read
+                            }
+                        }
+
+                        val now = System.currentTimeMillis()
+                        val speechNow = if (vad != null) {
+                            vad.acceptSamples(floats, read)
+                        } else {
+                            rms > 0.015f
+                        }
+
+                        if (speechNow) {
+                            heardSpeech = true
+                            lastSpeechMs = now
+                        } else if (autoStopOnSilence && heardSpeech && !autoStopFired) {
+                            val silentFor = now - lastSpeechMs
+                            if (silentFor >= silenceTimeoutMs) {
+                                autoStopFired = true
+                                onAutoStop()
+                                break
+                            }
+                        }
                     }
-                }
-
-                val now = System.currentTimeMillis()
-                val speechNow = if (vad != null) {
-                    vad.acceptSamples(floats, read)
-                } else {
-                    rms > 0.015f
-                }
-
-                if (speechNow) {
-                    heardSpeech = true
-                    lastSpeechMs = now
-                } else if (autoStopOnSilence && heardSpeech && !autoStopFired) {
-                    val silentFor = now - lastSpeechMs
-                    if (silentFor >= silenceTimeoutMs) {
-                        autoStopFired = true
-                        onAutoStop()
-                        break
-                    }
+                } finally {
+                    // Release native AudioRecord ONLY after the sole reader thread has exited read().
+                    releaseRecorderOnce()
                 }
             }
+            // Fallback in case the scope was already cancelled before the coroutine body entered try/finally.
+            job.invokeOnCompletion { releaseRecorderOnce() }
+            recordJob = job
+            lastRecordJob = job
         }
         return true
     }
@@ -180,20 +209,28 @@ class AudioCaptureController(context: Context) {
         _micSilentWarning.value = false
         _activeInputLabel.value = null
 
-        val job = recordJob
-        recordJob = null
-
-        audioRecord?.let { rec ->
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
+        val job: Job?
+        val rec: AudioRecord?
+        val vad: SileroVadProcessor?
+        synchronized(stateLock) {
+            job = recordJob
+            recordJob = null
+            rec = audioRecord
+            audioRecord = null
+            vad = activeVad
+            activeVad = null
         }
-        audioRecord = null
-        job?.join()
+
+        // Stop unblocks recorder.read(); recordJob's finally releases native AudioRecord after read() returns.
+        runCatching { rec?.stop() }
+        withContext(NonCancellable) {
+            job?.join()
+        }
         clearCommunicationDeviceIfNeeded()
         abandonAudioFocus()
 
         val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
-        val vadSegments = activeVad?.flushAndCollectSegments().orEmpty()
+        val vadSegments = vad?.flushAndCollectSegments().orEmpty()
         val vadTotalSamples = vadSegments.sumOf { it.size }
         if (vadTotalSamples >= MIN_SPEECH_SAMPLES) {
             val chunks = SileroVadProcessor.packSegmentsIntoChunks(vadSegments)
@@ -243,20 +280,56 @@ class AudioCaptureController(context: Context) {
         _amplitude.value = 0f
         _micSilentWarning.value = false
         _activeInputLabel.value = null
-        recordJob?.cancel()
-        recordJob = null
-        audioRecord?.let { rec ->
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
+
+        val job: Job?
+        val rec: AudioRecord?
+        val vad: SileroVadProcessor?
+        synchronized(stateLock) {
+            job = recordJob
+            recordJob = null
+            rec = audioRecord
+            audioRecord = null
+            vad = activeVad
+            activeVad = null
         }
-        audioRecord = null
+
+        job?.cancel()
+        // Only stop() here to unblock read(); recordJob's finally releases native AudioRecord safely.
+        runCatching { rec?.stop() }
         clearCommunicationDeviceIfNeeded()
         abandonAudioFocus()
         synchronized(rawLock) {
             rawChunks.clear()
             rawTotalSamples = 0
         }
-        activeVad?.reset()
+        if (vad != null) {
+            if (job != null) {
+                job.invokeOnCompletion { vad.reset() }
+            } else {
+                vad.reset()
+            }
+        }
+    }
+
+    /**
+     * Cancels any active capture and waits (uncancellably) until the IO read loop has
+     * exited and released its native AudioRecord handle.
+     */
+    suspend fun cancelAndJoin() {
+        cancel()
+        awaitPendingStop()
+    }
+
+    /**
+     * Waits for any previously cancelled recording job to finish exiting native read() / VAD calls.
+     */
+    suspend fun awaitPendingStop() {
+        val pending = synchronized(stateLock) { lastRecordJob }
+        if (pending != null) {
+            withContext(NonCancellable) {
+                pending.join()
+            }
+        }
     }
 
     /**
@@ -307,9 +380,12 @@ class AudioCaptureController(context: Context) {
     }
 
     private fun clearCommunicationDeviceIfNeeded() {
-        if (!usedCommunicationDevice) return
-        usedCommunicationDevice = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val shouldClear = synchronized(stateLock) {
+            if (!usedCommunicationDevice) return
+            usedCommunicationDevice = false
+            true
+        }
+        if (shouldClear && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { audioManager?.clearCommunicationDevice() }
         }
     }
@@ -323,13 +399,17 @@ class AudioCaptureController(context: Context) {
                     .build(),
             )
             .build()
-        focusRequest = req
+        synchronized(stateLock) {
+            focusRequest = req
+        }
         audioManager?.requestAudioFocus(req)
     }
 
     private fun abandonAudioFocus() {
-        focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
-        focusRequest = null
+        val req = synchronized(stateLock) {
+            focusRequest.also { focusRequest = null }
+        }
+        req?.let { audioManager?.abandonAudioFocusRequest(it) }
     }
 
     companion object {

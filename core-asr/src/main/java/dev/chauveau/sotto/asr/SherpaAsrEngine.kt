@@ -31,6 +31,12 @@ interface AsrEngine {
         sampleRate: Int = 16_000,
         onChunkProgress: (Int, Int) -> Unit = { _, _ -> },
     ): TranscriptionResult
+    suspend fun transcribeChunksWithModel(
+        model: InstalledAsrModel,
+        chunks: List<FloatArray>,
+        sampleRate: Int = 16_000,
+        onChunkProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): TranscriptionResult
     suspend fun unload()
     fun loadedModelId(): String?
 }
@@ -48,19 +54,26 @@ class SherpaAsrEngine(context: Context) : AsrEngine {
 
     override fun loadedModelId(): String? = currentModel?.id
 
-    override suspend fun ensureLoaded(model: InstalledAsrModel) = withContext(Dispatchers.IO) {
+    override suspend fun ensureLoaded(model: InstalledAsrModel): Unit = withContext(Dispatchers.IO) {
         mutex.withLock {
-            if (currentModel?.id == model.id && recognizer != null) return@withLock
-            recognizer?.release()
-            recognizer = null
-            currentModel = null
-
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            val assetManager: AssetManager? = if (model.isBundled) appContext.assets else null
-            val config = buildRecognizerConfig(model, threads)
-            recognizer = OfflineRecognizer(assetManager, config)
-            currentModel = model
+            ensureLoadedLocked(model)
         }
+    }
+
+    private fun ensureLoadedLocked(model: InstalledAsrModel): OfflineRecognizer {
+        val existing = recognizer
+        if (currentModel?.id == model.id && existing != null) return existing
+        recognizer = null
+        currentModel = null
+        existing?.release()
+
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val assetManager: AssetManager? = if (model.isBundled) appContext.assets else null
+        val config = buildRecognizerConfig(model, threads)
+        val created = OfflineRecognizer(assetManager, config)
+        recognizer = created
+        currentModel = model
+        return created
     }
 
     override suspend fun transcribe(samples: FloatArray, sampleRate: Int): TranscriptionResult =
@@ -74,44 +87,67 @@ class SherpaAsrEngine(context: Context) : AsrEngine {
         withContext(Dispatchers.Default) {
             mutex.withLock {
                 val rec = recognizer ?: error("ASR model not loaded")
-                val modelName = currentModel?.displayName ?: "unknown"
-                val nonEmpty = chunks.filter { it.isNotEmpty() }
-                if (nonEmpty.isEmpty()) {
-                    return@withLock TranscriptionResult("", 0L, 0L, modelName)
-                }
-
-                val totalAudioMs = (nonEmpty.sumOf { it.size.toLong() } * 1000L) / sampleRate
-                val t0 = System.nanoTime()
-                val parts = ArrayList<String>(nonEmpty.size)
-                nonEmpty.forEachIndexed { idx, chunk ->
-                    if (nonEmpty.size > 1) {
-                        onChunkProgress(idx + 1, nonEmpty.size)
-                    }
-                    val stream = rec.createStream()
-                    try {
-                        stream.acceptWaveform(chunk, sampleRate)
-                        rec.decode(stream)
-                        val piece = rec.getResult(stream).text.trim()
-                        if (piece.isNotEmpty()) parts += piece
-                    } finally {
-                        stream.release()
-                    }
-                }
-                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-                TranscriptionResult(
-                    text = parts.joinToString(" "),
-                    inferenceMs = elapsedMs,
-                    audioDurationMs = totalAudioMs,
-                    modelName = modelName,
-                )
+                transcribeLocked(rec, chunks, sampleRate, onChunkProgress)
             }
         }
 
-    override suspend fun unload() = withContext(Dispatchers.IO) {
+    override suspend fun transcribeChunksWithModel(
+        model: InstalledAsrModel,
+        chunks: List<FloatArray>,
+        sampleRate: Int,
+        onChunkProgress: (Int, Int) -> Unit,
+    ): TranscriptionResult =
+        withContext(Dispatchers.Default) {
+            mutex.withLock {
+                val rec = ensureLoadedLocked(model)
+                transcribeLocked(rec, chunks, sampleRate, onChunkProgress)
+            }
+        }
+
+    private fun transcribeLocked(
+        rec: OfflineRecognizer,
+        chunks: List<FloatArray>,
+        sampleRate: Int,
+        onChunkProgress: (Int, Int) -> Unit,
+    ): TranscriptionResult {
+        val modelName = currentModel?.displayName ?: "unknown"
+        val nonEmpty = chunks.filter { it.isNotEmpty() }
+        if (nonEmpty.isEmpty()) {
+            return TranscriptionResult("", 0L, 0L, modelName)
+        }
+
+        val totalAudioMs = (nonEmpty.sumOf { it.size.toLong() } * 1000L) / sampleRate
+        val t0 = System.nanoTime()
+        val parts = ArrayList<String>(nonEmpty.size)
+        nonEmpty.forEachIndexed { idx, chunk ->
+            if (nonEmpty.size > 1) {
+                onChunkProgress(idx + 1, nonEmpty.size)
+            }
+            val stream = rec.createStream()
+            try {
+                stream.acceptWaveform(chunk, sampleRate)
+                rec.decode(stream)
+                val piece = rec.getResult(stream).text.trim()
+                if (piece.isNotEmpty()) parts += piece
+            } finally {
+                stream.release()
+            }
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        return TranscriptionResult(
+            text = parts.joinToString(" "),
+            inferenceMs = elapsedMs,
+            audioDurationMs = totalAudioMs,
+            modelName = modelName,
+        )
+    }
+
+    override suspend fun unload(): Unit = withContext(Dispatchers.IO) {
         mutex.withLock {
-            recognizer?.release()
+            val old = recognizer
             recognizer = null
             currentModel = null
+            old?.release()
         }
     }
 

@@ -5,45 +5,87 @@ import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 
+internal interface NativeVadHandle {
+    fun acceptWaveform(samples: FloatArray)
+    fun isSpeechDetected(): Boolean
+    fun flush()
+    fun empty(): Boolean
+    fun frontSamples(): FloatArray
+    fun pop()
+    fun reset()
+    fun clear()
+    fun release()
+}
+
+private class SherpaVadHandle(
+    private val vad: Vad,
+) : NativeVadHandle {
+    override fun acceptWaveform(samples: FloatArray) = vad.acceptWaveform(samples)
+    override fun isSpeechDetected(): Boolean = vad.isSpeechDetected()
+    override fun flush() = vad.flush()
+    override fun empty(): Boolean = vad.empty()
+    override fun frontSamples(): FloatArray = vad.front().samples
+    override fun pop() = vad.pop()
+    override fun reset() = vad.reset()
+    override fun clear() = vad.clear()
+    override fun release() = vad.release()
+}
+
 /**
  * Wraps sherpa-onnx's Silero VAD v5 for speech segmentation, silence trimming,
  * and hands-free auto-endpointing.
+ *
+ * All native calls are serialized under [lock] and guarded by [released] because
+ * sherpa-onnx's [Vad] JNI wrapper holds an unsynchronized raw native pointer whose
+ * release()/finalize() calls C++ delete before clearing the pointer.
  */
-class SileroVadProcessor(
-    assetManager: AssetManager,
-    modelAssetPath: String = "models/silero_vad_v5.onnx",
-    minSilenceDurationSec: Float = 1.1f,
+class SileroVadProcessor internal constructor(
+    private val vad: NativeVadHandle,
+    private val windowSize: Int = 512,
 ) {
-    private val windowSize = 512 // 32 ms at 16 kHz
-    private val vad: Vad
+    private val lock = Any()
+    @Volatile
+    private var released = false
 
     private val residual = FloatArray(windowSize)
     private var residualCount = 0
 
-    init {
-        val silero = SileroVadModelConfig(
-            model = modelAssetPath,
-            threshold = 0.32f,
-            minSilenceDuration = minSilenceDurationSec,
-            minSpeechDuration = 0.12f,
-            windowSize = windowSize,
-            maxSpeechDuration = 30.0f,
-        )
-        val config = VadModelConfig(
-            sileroVadModelConfig = silero,
-            sampleRate = AudioCaptureController.SAMPLE_RATE,
-            numThreads = 1,
-            provider = "cpu",
-            debug = false,
-        )
-        vad = Vad(assetManager, config)
-    }
+    constructor(
+        assetManager: AssetManager,
+        modelAssetPath: String = "models/silero_vad_v5.onnx",
+        minSilenceDurationSec: Float = 1.1f,
+    ) : this(
+        vad = SherpaVadHandle(
+            Vad(
+                assetManager,
+                VadModelConfig(
+                    sileroVadModelConfig = SileroVadModelConfig(
+                        model = modelAssetPath,
+                        threshold = 0.32f,
+                        minSilenceDuration = minSilenceDurationSec,
+                        minSpeechDuration = 0.12f,
+                        windowSize = 512,
+                        maxSpeechDuration = 30.0f,
+                    ),
+                    sampleRate = AudioCaptureController.SAMPLE_RATE,
+                    numThreads = 1,
+                    provider = "cpu",
+                    debug = false,
+                ),
+            ),
+        ),
+        windowSize = 512,
+    )
+
+    val isReleased: Boolean
+        get() = released
 
     /**
      * Feeds 16 kHz normalized [-1, 1] PCM audio into Silero VAD.
      * Returns true while speech is currently detected.
      */
-    fun acceptSamples(samples: FloatArray, count: Int = samples.size): Boolean {
+    fun acceptSamples(samples: FloatArray, count: Int = samples.size): Boolean = synchronized(lock) {
+        if (released) return false
         var offset = 0
         while (offset < count) {
             val need = windowSize - residualCount
@@ -62,11 +104,12 @@ class SileroVadProcessor(
     /**
      * Flushes any trailing speech and drains all detected speech segments.
      */
-    fun flushAndCollectSegments(): List<FloatArray> {
+    fun flushAndCollectSegments(): List<FloatArray> = synchronized(lock) {
+        if (released) return emptyList()
         vad.flush()
         val segments = mutableListOf<FloatArray>()
         while (!vad.empty()) {
-            val seg = vad.front().samples
+            val seg = vad.frontSamples()
             vad.pop()
             if (seg.isNotEmpty()) {
                 segments += seg
@@ -85,15 +128,21 @@ class SileroVadProcessor(
         return joinSegmentsWithPadding(segments)
     }
 
-    fun hasCompletedSegment(): Boolean = !vad.empty()
+    fun hasCompletedSegment(): Boolean = synchronized(lock) {
+        !released && !vad.empty()
+    }
 
-    fun reset() {
+    fun reset() = synchronized(lock) {
+        if (released) return
         residualCount = 0
         vad.reset()
         vad.clear()
     }
 
-    fun release() {
+    fun release() = synchronized(lock) {
+        if (released) return
+        released = true
+        residualCount = 0
         vad.release()
     }
 

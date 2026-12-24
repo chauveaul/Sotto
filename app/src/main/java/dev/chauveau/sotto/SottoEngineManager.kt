@@ -11,10 +11,15 @@ import dev.chauveau.sotto.cleanup.SmartCleanupEngine
 import dev.chauveau.sotto.storage.SottoPreferencesStore
 import dev.chauveau.sotto.storage.SottoSettings
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 
 data class DictationOutcome(
     val text: String,
@@ -40,8 +45,13 @@ class SottoEngineManager(
     private val asrEngine = SherpaAsrEngine(appContext)
     private val cleanupEngine = SmartCleanupEngine()
 
+    private val vadMutex = Mutex()
+    private val releaseMutex = Mutex()
+    private val activeOperations = AtomicInteger(0)
+
     private var vad: SileroVadProcessor? = null
     private var vadSilenceMsLoaded = -1
+    private var warmupJob: Job? = null
     private var llmIdleJob: Job? = null
     private var asrIdleJob: Job? = null
 
@@ -61,10 +71,12 @@ class SottoEngineManager(
         handsFree: Boolean,
         onAutoStop: () -> Unit,
     ): Boolean {
+        audioCapture.awaitPendingStop()
         val settings = preferences.currentSettings()
         val vadProcessor = getOrInitVad(settings.vadSilenceMs)
         // Warm up ASR in the background while the user speaks
-        appScope.launch {
+        warmupJob?.cancel()
+        warmupJob = appScope.launch {
             runCatching { asrEngine.ensureLoaded(settings.activeAsrModel()) }
         }
         cancelIdleTimers()
@@ -83,103 +95,112 @@ class SottoEngineManager(
         selectedText: String? = null,
         onStageChange: (String) -> Unit = {},
     ): DictationOutcome {
-        val recorded = audioCapture.stopAndCollect()
-        if (recorded.chunks.isEmpty()) {
-            scheduleIdleUnloads()
-            return DictationOutcome("", "", 0L, 0L, false)
-        }
-
-        val settings = preferences.currentSettings()
-        onStageChange("Transcribing...")
-        asrEngine.ensureLoaded(settings.activeAsrModel())
-        val asr = asrEngine.transcribeChunks(
-            chunks = recorded.chunks,
-            sampleRate = AudioCaptureController.SAMPLE_RATE,
-            onChunkProgress = { idx, total ->
-                onStageChange("Transcribing ($idx/$total)...")
-            },
-        )
-        if (asr.text.isBlank()) {
-            scheduleIdleUnloads()
-            return DictationOutcome("", "", asr.inferenceMs, 0L, false)
-        }
-
-        // Select-to-rewrite mode when text is highlighted and a Smart LLM is installed
-        if (!selectedText.isNullOrBlank() && !context.isPasswordField && settings.activeLlmModel() != null) {
-            onStageChange("Rewriting selection...")
-            val rewritten = cleanupEngine.rewriteSelection(
-                selectedText = selectedText,
-                instruction = asr.text,
-                settings = settings,
-                context = context,
-            )
-            if (rewritten != null) {
+        activeOperations.incrementAndGet()
+        try {
+            val recorded = audioCapture.stopAndCollect()
+            if (recorded.chunks.isEmpty()) {
                 scheduleIdleUnloads()
-                return DictationOutcome(
-                    text = rewritten.text,
-                    rawTranscript = asr.text,
-                    asrMs = asr.inferenceMs,
-                    cleanupMs = rewritten.cleanupMs,
-                    usedSmartLlm = true,
-                    wasSelectionRewrite = true,
-                )
+                return DictationOutcome("", "", 0L, 0L, false)
             }
-        }
 
-        onStageChange("Cleaning up...")
-        val cleaned = cleanupEngine.clean(asr.text, settings, context)
-        scheduleIdleUnloads()
-        return DictationOutcome(
-            text = cleaned.text,
-            rawTranscript = asr.text,
-            asrMs = asr.inferenceMs,
-            cleanupMs = cleaned.cleanupMs,
-            usedSmartLlm = cleaned.usedSmartLlm,
-        )
+            val settings = preferences.currentSettings()
+            onStageChange("Transcribing...")
+            val asr = asrEngine.transcribeChunksWithModel(
+                model = settings.activeAsrModel(),
+                chunks = recorded.chunks,
+                sampleRate = AudioCaptureController.SAMPLE_RATE,
+                onChunkProgress = { idx, total ->
+                    onStageChange("Transcribing ($idx/$total)...")
+                },
+            )
+            if (asr.text.isBlank()) {
+                scheduleIdleUnloads()
+                return DictationOutcome("", "", asr.inferenceMs, 0L, false)
+            }
+
+            // Select-to-rewrite mode when text is highlighted and a Smart LLM is installed
+            if (!selectedText.isNullOrBlank() && !context.isPasswordField && settings.activeLlmModel() != null) {
+                onStageChange("Rewriting selection...")
+                val rewritten = cleanupEngine.rewriteSelection(
+                    selectedText = selectedText,
+                    instruction = asr.text,
+                    settings = settings,
+                    context = context,
+                )
+                if (rewritten != null) {
+                    scheduleIdleUnloads()
+                    return DictationOutcome(
+                        text = rewritten.text,
+                        rawTranscript = asr.text,
+                        asrMs = asr.inferenceMs,
+                        cleanupMs = rewritten.cleanupMs,
+                        usedSmartLlm = true,
+                        wasSelectionRewrite = true,
+                    )
+                }
+            }
+
+            onStageChange("Cleaning up...")
+            val cleaned = cleanupEngine.clean(asr.text, settings, context)
+            scheduleIdleUnloads()
+            return DictationOutcome(
+                text = cleaned.text,
+                rawTranscript = asr.text,
+                asrMs = asr.inferenceMs,
+                cleanupMs = cleaned.cleanupMs,
+                usedSmartLlm = cleaned.usedSmartLlm,
+            )
+        } finally {
+            activeOperations.decrementAndGet()
+        }
     }
 
     suspend fun transcribeAudioUri(
         uri: Uri,
         onStageChange: (String) -> Unit = {},
     ): DictationOutcome {
-        cancelIdleTimers()
-        onStageChange("Decoding audio...")
-        val decoded = AudioFileDecoder.decodeToChunks(appContext, uri)
-        if (decoded.chunks.isEmpty()) {
-            scheduleIdleUnloads()
-            return DictationOutcome("", "", 0L, 0L, false)
-        }
+        activeOperations.incrementAndGet()
+        try {
+            cancelIdleTimers()
+            onStageChange("Decoding audio...")
+            val decoded = AudioFileDecoder.decodeToChunks(appContext, uri)
+            if (decoded.chunks.isEmpty()) {
+                scheduleIdleUnloads()
+                return DictationOutcome("", "", 0L, 0L, false)
+            }
 
-        val settings = preferences.currentSettings()
-        onStageChange("Loading speech model...")
-        asrEngine.ensureLoaded(settings.activeAsrModel())
-        onStageChange("Transcribing...")
-        val asr = asrEngine.transcribeChunks(
-            chunks = decoded.chunks,
-            sampleRate = AudioCaptureController.SAMPLE_RATE,
-            onChunkProgress = { idx, total ->
-                onStageChange("Transcribing ($idx/$total)...")
-            },
-        )
-        if (asr.text.isBlank()) {
-            scheduleIdleUnloads()
-            return DictationOutcome("", "", asr.inferenceMs, 0L, false)
-        }
+            val settings = preferences.currentSettings()
+            onStageChange("Loading speech model...")
+            val asr = asrEngine.transcribeChunksWithModel(
+                model = settings.activeAsrModel(),
+                chunks = decoded.chunks,
+                sampleRate = AudioCaptureController.SAMPLE_RATE,
+                onChunkProgress = { idx, total ->
+                    onStageChange("Transcribing ($idx/$total)...")
+                },
+            )
+            if (asr.text.isBlank()) {
+                scheduleIdleUnloads()
+                return DictationOutcome("", "", asr.inferenceMs, 0L, false)
+            }
 
-        onStageChange("Cleaning up...")
-        val cleaned = cleanupEngine.clean(
-            rawTranscript = asr.text,
-            settings = settings,
-            context = DictationContext(tone = settings.defaultTone),
-        )
-        scheduleIdleUnloads()
-        return DictationOutcome(
-            text = cleaned.text,
-            rawTranscript = asr.text,
-            asrMs = asr.inferenceMs,
-            cleanupMs = cleaned.cleanupMs,
-            usedSmartLlm = cleaned.usedSmartLlm,
-        )
+            onStageChange("Cleaning up...")
+            val cleaned = cleanupEngine.clean(
+                rawTranscript = asr.text,
+                settings = settings,
+                context = DictationContext(tone = settings.defaultTone),
+            )
+            scheduleIdleUnloads()
+            return DictationOutcome(
+                text = cleaned.text,
+                rawTranscript = asr.text,
+                asrMs = asr.inferenceMs,
+                cleanupMs = cleaned.cleanupMs,
+                usedSmartLlm = cleaned.usedSmartLlm,
+            )
+        } finally {
+            activeOperations.decrementAndGet()
+        }
     }
 
     fun cancelListening() {
@@ -188,32 +209,60 @@ class SottoEngineManager(
     }
 
     suspend fun releaseLlmForMemoryPressure() {
+        if (activeOperations.get() > 0) return
         llmIdleJob?.cancel()
         cleanupEngine.unloadLlm()
     }
 
-    suspend fun releaseAll() {
-        cancelIdleTimers()
-        audioCapture.cancel()
-        cleanupEngine.unloadLlm()
-        asrEngine.unload()
-        vad?.release()
-        vad = null
-        vadSilenceMsLoaded = -1
+    suspend fun releaseAllIfIdle() {
+        if (isRecording.value || activeOperations.get() > 0) {
+            releaseLlmForMemoryPressure()
+            return
+        }
+        releaseAll()
     }
 
-    private fun getOrInitVad(silenceMs: Int): SileroVadProcessor? {
-        if (vad != null && vadSilenceMsLoaded == silenceMs) return vad
-        vad?.release()
-        vad = runCatching {
-            SileroVadProcessor(
-                assetManager = appContext.assets,
-                modelAssetPath = SottoSettings.BUNDLED_SILERO_VAD_ASSET,
-                minSilenceDurationSec = silenceMs / 1000f,
-            )
-        }.getOrNull()
-        vadSilenceMsLoaded = silenceMs
-        return vad
+    suspend fun releaseAll() = releaseMutex.withLock {
+        cancelIdleTimers()
+        warmupJob?.cancel()
+        warmupJob = null
+        audioCapture.cancelAndJoin()
+        cleanupEngine.unloadLlm()
+        asrEngine.unload()
+        releaseVadLocked()
+    }
+
+    private suspend fun getOrInitVad(silenceMs: Int): SileroVadProcessor? = vadMutex.withLock {
+        val current = vad
+        if (current != null && !current.isReleased && vadSilenceMsLoaded == silenceMs) {
+            return@withLock current
+        }
+        vad = null
+        vadSilenceMsLoaded = -1
+        if (current != null) {
+            withContext(Dispatchers.IO) { current.release() }
+        }
+        val created = withContext(Dispatchers.IO) {
+            runCatching {
+                SileroVadProcessor(
+                    assetManager = appContext.assets,
+                    modelAssetPath = SottoSettings.BUNDLED_SILERO_VAD_ASSET,
+                    minSilenceDurationSec = silenceMs / 1000f,
+                )
+            }.getOrNull()
+        }
+        vad = created
+        vadSilenceMsLoaded = if (created != null) silenceMs else -1
+        created
+    }
+
+    private suspend fun releaseVadLocked() = vadMutex.withLock {
+        val toRelease = vad
+        vad = null
+        vadSilenceMsLoaded = -1
+        if (toRelease != null) {
+            withContext(Dispatchers.IO) { toRelease.release() }
+        }
     }
 
     private fun cancelIdleTimers() {

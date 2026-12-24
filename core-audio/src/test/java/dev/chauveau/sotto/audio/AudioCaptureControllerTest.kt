@@ -1,11 +1,95 @@
 package dev.chauveau.sotto.audio
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 class AudioCaptureControllerTest {
+    private class StrictFakeNativeVad : NativeVadHandle {
+        val releaseCount = AtomicInteger(0)
+        val useAfterFreeViolations = AtomicInteger(0)
+        val concurrentAccessViolations = AtomicInteger(0)
+        private val inUse = AtomicBoolean(false)
+        @Volatile
+        private var freed = false
+
+        private inline fun <T> guardNative(block: () -> T): T {
+            if (!inUse.compareAndSet(false, true)) {
+                concurrentAccessViolations.incrementAndGet()
+            }
+            try {
+                if (freed) {
+                    useAfterFreeViolations.incrementAndGet()
+                }
+                return block()
+            } finally {
+                inUse.set(false)
+            }
+        }
+
+        override fun acceptWaveform(samples: FloatArray) = guardNative { Thread.yield() }
+        override fun isSpeechDetected(): Boolean = guardNative { false }
+        override fun flush() = guardNative { Thread.yield() }
+        override fun empty(): Boolean = guardNative { true }
+        override fun frontSamples(): FloatArray = guardNative { FloatArray(0) }
+        override fun pop() = guardNative {}
+        override fun reset() = guardNative { Thread.yield() }
+        override fun clear() = guardNative { Thread.yield() }
+        override fun release() = guardNative {
+            releaseCount.incrementAndGet()
+            freed = true
+        }
+    }
+
+    @Test
+    fun sileroVadProcessorNeverDoubleFreesOrUsesAfterReleaseUnderContention() {
+        repeat(25) {
+            val fake = StrictFakeNativeVad()
+            val processor = SileroVadProcessor(vad = fake, windowSize = 512)
+            val threads = 6
+            val start = CountDownLatch(1)
+            val done = CountDownLatch(threads)
+            val pool = Executors.newFixedThreadPool(threads)
+            val samples = FloatArray(1024) { 0.1f }
+
+            for (t in 0 until threads) {
+                pool.submit {
+                    try {
+                        start.await()
+                        when (t % 3) {
+                            0 -> repeat(40) { processor.acceptSamples(samples) }
+                            1 -> repeat(40) {
+                                processor.reset()
+                                processor.flushAndCollectSegments()
+                            }
+                            2 -> repeat(10) { processor.release() }
+                        }
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            start.countDown()
+            assertTrue(done.await(10, TimeUnit.SECONDS))
+            pool.shutdownNow()
+
+            assertTrue(processor.isReleased)
+            assertEquals("Native Vad must be freed exactly once", 1, fake.releaseCount.get())
+            assertEquals("Native Vad must never be used after release", 0, fake.useAfterFreeViolations.get())
+            assertEquals("Native Vad must never be accessed concurrently", 0, fake.concurrentAccessViolations.get())
+            assertFalse(processor.acceptSamples(samples))
+            assertTrue(processor.flushAndCollectSegments().isEmpty())
+            assertFalse(processor.hasCompletedSegment())
+        }
+    }
+
     @Test
     fun boostsQuietSpeechWithoutClipping() {
         val quiet = floatArrayOf(0.05f, -0.02f, 0.04f, -0.05f)

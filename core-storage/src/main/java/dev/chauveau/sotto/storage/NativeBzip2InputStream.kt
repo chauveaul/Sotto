@@ -27,13 +27,16 @@ internal class NativeBzip2InputStream(
         }
     }
 
+    @Synchronized
     override fun read(): Int {
         val n = read(singleByte, 0, 1)
         return if (n <= 0) -1 else (singleByte[0].toInt() and 0xFF)
     }
 
+    @Synchronized
     override fun read(b: ByteArray, off: Int, len: Int): Int {
         if (closed) throw IOException("Stream closed")
+        if (off < 0 || len < 0 || off > b.size - len) throw IndexOutOfBoundsException()
         if (len == 0) return 0
         if (streamEnded) return -1
 
@@ -86,12 +89,14 @@ internal class NativeBzip2InputStream(
         }
     }
 
+    @Synchronized
     override fun close() {
         if (!closed) {
             closed = true
-            if (handle != 0L) {
-                nativeDestroy(handle)
-                handle = 0L
+            val h = handle
+            handle = 0L
+            if (h != 0L) {
+                nativeDestroy(h)
             }
             source.close()
         }
